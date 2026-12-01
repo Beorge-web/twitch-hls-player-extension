@@ -50,6 +50,7 @@ export class MainWorldController {
         void this.engine.seekRelativeDvr(deltaSec);
       },
       onVolumeChange: (volume, muted) => {
+        this.engine.setAudio(volume, muted);
         this.applyLocalSettingsPatch({ volume, muted });
       },
       onLatencyChange: (targetLatencySec) => {

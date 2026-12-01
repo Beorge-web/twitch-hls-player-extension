@@ -138,6 +138,23 @@ export class HlsPlayerEngine {
     }
   }
 
+  /**
+   * Explicitly applies user-initiated volume/mute changes even if browser autoplay policy
+   * previously forced `video.muted = true` out of sync with `settings.muted`.
+   */
+  public setAudio(volume: number, muted: boolean): void {
+    const safeVol = Math.min(1, Math.max(0, Number.isFinite(volume) ? volume : 1));
+    const safeMuted = Boolean(muted);
+    this.settings = { ...this.settings, volume: safeVol, muted: safeMuted };
+    if (this.video) {
+      this.video.volume = safeVol;
+      this.video.muted = safeMuted;
+      if (!safeMuted) {
+        this.compressor.resumeIfNeeded();
+      }
+    }
+  }
+
   public resumeAudioContextIfNeeded(): void {
     this.compressor.resumeIfNeeded();
   }
