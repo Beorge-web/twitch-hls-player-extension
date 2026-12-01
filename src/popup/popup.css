@@ -1,0 +1,391 @@
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  width: 344px;
+  background: #0e0e10;
+  color: #efeff1;
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 12.5px;
+}
+
+.app {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 8px;
+  border-bottom: 1px solid #26262c;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.brand-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #666670;
+}
+
+.brand-dot.live {
+  background: #00e68a;
+  box-shadow: 0 0 8px rgba(0, 230, 138, 0.7);
+}
+
+.brand-dot.warn {
+  background: #f5a623;
+}
+
+h1 {
+  font-size: 14px;
+  font-weight: 700;
+  color: #fff;
+}
+
+.subtitle {
+  font-size: 11px;
+  color: #adadb8;
+  margin-top: 1px;
+}
+
+.tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  background: #18181b;
+  border: 1px solid #26262c;
+  border-radius: 7px;
+  padding: 3px;
+}
+
+.tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 28px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: #adadb8;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.tab:hover {
+  color: #efeff1;
+}
+
+.tab.active {
+  background: #2b2b34;
+  color: #fff;
+}
+
+.tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #2e2e36;
+  color: #adadb8;
+  font-size: 10px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.tab-badge.has-events {
+  background: rgba(0, 230, 138, 0.18);
+  color: #00e68a;
+}
+
+.tab-badge.has-errors {
+  background: rgba(235, 4, 0, 0.25);
+  color: #ff6b6b;
+}
+
+.tab-panel {
+  display: none;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tab-panel.active {
+  display: flex;
+}
+
+.card {
+  background: #18181b;
+  border: 1px solid #26262c;
+  border-radius: 8px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: #adadb8;
+}
+
+.btn-small {
+  border: 1px solid rgba(145, 70, 255, 0.6);
+  background: rgba(145, 70, 255, 0.2);
+  color: #d7b8ff;
+  border-radius: 5px;
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-small:hover {
+  background: rgba(145, 70, 255, 0.42);
+  color: #fff;
+}
+
+.btn-small:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.metrics {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.metric {
+  background: #1f1f23;
+  border-radius: 6px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  font-variant-numeric: tabular-nums;
+}
+
+.m-label {
+  font-size: 10px;
+  color: #adadb8;
+}
+
+.m-val {
+  font-size: 13px;
+  font-weight: 700;
+  color: #fff;
+  margin-top: 2px;
+}
+
+.good {
+  color: #00e68a;
+}
+
+.control {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.control.row {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 4px;
+}
+
+.control-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+}
+
+.control-head strong {
+  color: #bf94ff;
+  font-variant-numeric: tabular-nums;
+}
+
+input[type="range"] {
+  width: 100%;
+  accent-color: #9146ff;
+  cursor: pointer;
+}
+
+select {
+  background: #1f1f23;
+  color: #efeff1;
+  border: 1px solid #3a3a44;
+  border-radius: 5px;
+  padding: 4px 6px;
+  font-size: 12px;
+}
+
+.switch {
+  position: relative;
+  display: inline-block;
+  width: 38px;
+  height: 20px;
+}
+
+.switch input {
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+
+.slider {
+  position: absolute;
+  inset: 0;
+  cursor: pointer;
+  background: #3a3a44;
+  border-radius: 999px;
+  transition: background 0.18s ease;
+}
+
+.slider::before {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 3px;
+  width: 14px;
+  height: 14px;
+  background: #fff;
+  border-radius: 50%;
+  transition: transform 0.18s ease;
+}
+
+.switch input:checked + .slider {
+  background: #9146ff;
+}
+
+.switch input:checked + .slider::before {
+  transform: translateX(18px);
+}
+
+/* Logs tab */
+.log-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.chip {
+  border: 1px solid #32323b;
+  background: #1f1f23;
+  color: #adadb8;
+  border-radius: 5px;
+  padding: 2px 7px;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.chip.active {
+  border-color: rgba(145, 70, 255, 0.7);
+  background: rgba(145, 70, 255, 0.25);
+  color: #fff;
+}
+
+.log-summary {
+  background: #1f1f23;
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 11px;
+  color: #adadb8;
+  font-variant-numeric: tabular-nums;
+}
+
+.log-summary strong {
+  color: #efeff1;
+}
+
+.log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 310px;
+  min-height: 200px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.log-empty {
+  color: #848494;
+  font-size: 11.5px;
+  text-align: center;
+  padding: 36px 10px;
+}
+
+.log-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  background: #141417;
+  border: 1px solid #232329;
+  border-radius: 5px;
+  padding: 6px 7px;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.log-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin-top: 4px;
+  flex-shrink: 0;
+  background: #6c8cff;
+}
+
+.log-dot.watchdog {
+  background: #f5a623;
+}
+
+.log-dot.hedge-win {
+  background: #00e68a;
+}
+
+.log-dot.node-switch {
+  background: #bf94ff;
+}
+
+.log-dot.error,
+.log-dot.stall {
+  background: #ff5c5c;
+}
+
+.log-time {
+  color: #7c7c8c;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.log-msg {
+  color: #efeff1;
+  word-break: break-word;
+}

@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Twitch Resilient HLS Player</title>
+    <link rel="stylesheet" href="../../assets/popup.css" />
+  </head>
+  <body>
+    <div class="app">
+      <header class="header">
+        <div class="brand">
+          <span class="brand-dot" id="statusDot"></span>
+          <div>
+            <h1>Resilient HLS</h1>
+            <p class="subtitle" id="channelSubtitle">Ожидание стрима Twitch</p>
+          </div>
+        </div>
+        <label class="switch" title="Включить / отключить HLS движок">
+          <input type="checkbox" id="enabledToggle" checked />
+          <span class="slider"></span>
+        </label>
+      </header>
+
+      <nav class="tabs" role="tablist">
+        <button type="button" class="tab active" id="tabMainBtn" data-tab="main" role="tab" aria-selected="true">
+          Обзор
+        </button>
+        <button type="button" class="tab" id="tabLogsBtn" data-tab="logs" role="tab" aria-selected="false">
+          <span>Лог дропов</span>
+          <span class="tab-badge" id="logsBadge">0</span>
+        </button>
+      </nav>
+
+      <!-- TAB 1: Main telemetry & settings -->
+      <div class="tab-panel active" id="panelMain">
+        <section class="card" id="telemetryCard">
+          <div class="card-head">
+            <span>Телеметрия</span>
+            <button type="button" class="btn-small" id="switchNodeBtn">Сменить ноду</button>
+          </div>
+          <div class="metrics">
+            <div class="metric">
+              <span class="m-label">Нода</span>
+              <span class="m-val" id="mNode">—</span>
+            </div>
+            <div class="metric">
+              <span class="m-label">Задержка</span>
+              <span class="m-val" id="mLatency">—</span>
+            </div>
+            <div class="metric">
+              <span class="m-label">Буфер</span>
+              <span class="m-val" id="mBuffer">—</span>
+            </div>
+            <div class="metric">
+              <span class="m-label">Качество</span>
+              <span class="m-val" id="mQuality">—</span>
+            </div>
+            <div class="metric">
+              <span class="m-label">Hedged Wins</span>
+              <span class="m-val good" id="mHedged">0</span>
+            </div>
+            <div class="metric">
+              <span class="m-label">Смен ноды / Сталлы</span>
+              <span class="m-val" id="mSwitchesStalls">0 / 0</span>
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <span>Настройки движка</span>
+          </div>
+
+          <div class="control">
+            <div class="control-head">
+              <span>Окно задержки (2.0–5.0с)</span>
+              <strong id="latencyVal">3.5с</strong>
+            </div>
+            <input type="range" id="latencyRange" min="2.0" max="5.0" step="0.5" value="3.5" />
+          </div>
+
+          <div class="control">
+            <div class="control-head">
+              <span>Watchdog сегмента (Hedged Retry)</span>
+              <strong id="stallVal">900мс</strong>
+            </div>
+            <input type="range" id="stallRange" min="700" max="1200" step="50" value="900" />
+          </div>
+
+          <div class="control">
+            <div class="control-head">
+              <span>Таймаут плейлиста (m3u8)</span>
+              <strong id="playlistVal">800мс</strong>
+            </div>
+            <input type="range" id="playlistRange" min="600" max="1000" step="50" value="800" />
+          </div>
+
+          <div class="control row">
+            <span>Качество по умолчанию</span>
+            <select id="qualitySelect">
+              <option value="source">Source (макс.)</option>
+              <option value="1080p60">1080p60</option>
+              <option value="720p60">720p60</option>
+              <option value="auto">Auto (ABR)</option>
+            </select>
+          </div>
+
+          <div class="control row">
+            <span>FFZ Компрессор звука (C)</span>
+            <input type="checkbox" id="compressorToggle" />
+          </div>
+
+          <div class="control">
+            <div class="control-head">
+              <span>FFZ Gain (усиление звука)</span>
+              <strong id="gainVal">100%</strong>
+            </div>
+            <input type="range" id="gainRange" min="0" max="2" step="0.05" value="1" />
+          </div>
+
+          <div class="control row">
+            <span>Авто-смена деградировавшей ноды</span>
+            <input type="checkbox" id="autoSwitchToggle" checked />
+          </div>
+
+          <div class="control row">
+            <span>Показывать пилюлю статуса в плеере</span>
+            <input type="checkbox" id="hudPillToggle" checked />
+          </div>
+        </section>
+      </div>
+
+      <!-- TAB 2: Event / Drop Log -->
+      <div class="tab-panel" id="panelLogs">
+        <section class="card log-card">
+          <div class="card-head">
+            <span>События и дропы</span>
+            <div class="log-head-actions">
+              <button type="button" class="chip active" id="filterAllBtn">Все</button>
+              <button type="button" class="chip" id="filterDropsBtn">Дропы</button>
+              <button type="button" class="btn-small" id="clearLogsBtn">Очистить</button>
+            </div>
+          </div>
+
+          <div class="log-summary" id="logSummary">
+            Watchdog: <strong id="sumWatchdog">0</strong> · Спасено: <strong id="sumHedged" class="good">0</strong> · Нод: <strong id="sumNodes">0</strong> · Сталлов: <strong id="sumStalls">0</strong>
+          </div>
+
+          <div class="log-list" id="logList">
+            <div class="log-empty">Пока нет событий — стрим идёт стабильно.</div>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <script src="../../assets/popup.js"></script>
+  </body>
+</html>

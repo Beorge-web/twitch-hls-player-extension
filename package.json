@@ -1,0 +1,28 @@
+{
+  "name": "twitch-hls-player-extension",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Seamless Twitch live HLS player powered by hls.js with byte-level stall watchdog, parallel hedged retries, and automatic edge node switching.",
+  "scripts": {
+    "build:background": "node scripts/build-entry.mjs background",
+    "build:main": "node scripts/build-entry.mjs main",
+    "build:content": "node scripts/build-entry.mjs content",
+    "build:popup": "node scripts/build-entry.mjs popup",
+    "build": "npm run build:background && npm run build:main && npm run build:content && npm run build:popup && node scripts/copy-static.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "verify:chrome": "node scripts/verify-chrome-live.mjs"
+  },
+  "dependencies": {
+    "hls.js": "^1.5.20"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.287",
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.5",
+    "vitest": "^2.1.8"
+  }
+}

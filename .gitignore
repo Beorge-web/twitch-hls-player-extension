@@ -1,0 +1,6 @@
+node_modules/
+dist/
+*.zip
+HANDOFF.md
+.DS_Store
+Thumbs.db

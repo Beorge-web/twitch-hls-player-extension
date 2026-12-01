@@ -1,0 +1,1041 @@
+import Hls, { Events, ErrorTypes, type ErrorData, type Level } from "hls.js";
+import {
+  computeLatencyConfig,
+  evaluateLatencyGuard,
+  type LatencyConfig,
+} from "../core/latency";
+import { NodeHealthTracker } from "../core/node-health";
+import { createResilientLoaderClass } from "../core/resilient-hls-loader";
+import {
+  createEmptyTelemetry,
+  type ExtensionSettings,
+  type PlayerTelemetry,
+  type QualityOption,
+  type QualityPreference,
+  type TelemetryEventKind,
+  type TelemetryLogEntry,
+} from "../core/types";
+import {
+  attachAntiSpoilerFiber,
+  detachAntiSpoilerFiber,
+} from "./anti-spoiler-compat";
+import { AudioCompressor } from "./audio-compressor";
+import type { TwitchInterceptor } from "./twitch-interceptor";
+import {
+  UsherClient,
+  type LiveDvrInfo,
+  type VodDvrPlaylistResult,
+} from "./usher-client";
+
+export interface HlsEngineCallbacks {
+  onTelemetry: (telemetry: PlayerTelemetry) => void;
+  onOffline: () => void;
+  onFatalFallback?: (reason: string) => void;
+}
+
+export class HlsPlayerEngine {
+  private readonly interceptor: TwitchInterceptor;
+  private readonly usherClient: UsherClient;
+  private readonly callbacks: HlsEngineCallbacks;
+  private readonly nodeHealth = new NodeHealthTracker();
+  private readonly compressor = new AudioCompressor();
+
+  private settings: ExtensionSettings;
+  private video: HTMLVideoElement | null = null;
+  private hls: Hls | null = null;
+  private channel: string | null = null;
+  private telemetry: PlayerTelemetry = createEmptyTelemetry();
+  private latencyConfig: LatencyConfig;
+
+  private prefetchedManifest = new Map<string, string>();
+  private sessionAbort: AbortController | null = null;
+  private guardTimer: ReturnType<typeof setInterval> | null = null;
+  private telemetryTimer: ReturnType<typeof setInterval> | null = null;
+
+  private isSwitchingNode = false;
+  private isSwitchingDvr = false;
+  private hasStartedPlaying = false;
+  private lastMediaRecoveryAt = 0;
+  private activeQualityOverride: number | null = null;
+  private nextLogId = 1;
+  private logs: TelemetryLogEntry[] = [];
+  private dvrInfo: LiveDvrInfo | null = null;
+  private dvrPlaylistCache: VodDvrPlaylistResult | null = null;
+  private dvrActive = false;
+  private pendingDvrStartSec: number | null = null;
+
+  private videoListeners: Array<() => void> = [];
+
+  constructor(
+    interceptor: TwitchInterceptor,
+    settings: ExtensionSettings,
+    callbacks: HlsEngineCallbacks
+  ) {
+    this.interceptor = interceptor;
+    this.usherClient = new UsherClient(interceptor);
+    this.settings = { ...settings };
+    this.callbacks = callbacks;
+    this.latencyConfig = computeLatencyConfig(settings.targetLatencySec);
+  }
+
+  public getTelemetry(): PlayerTelemetry {
+    return { ...this.telemetry, recentLogs: [...this.logs] };
+  }
+
+  public clearLogs(): void {
+    this.logs = [];
+    this.telemetry = { ...this.telemetry, recentLogs: [], updatedAt: Date.now() };
+    this.emitTelemetry();
+  }
+
+  private pushLog(kind: TelemetryEventKind, message: string): void {
+    const entry: TelemetryLogEntry = {
+      id: this.nextLogId++,
+      ts: Date.now(),
+      kind,
+      message,
+    };
+    this.logs.push(entry);
+    if (this.logs.length > 30) {
+      this.logs.splice(0, this.logs.length - 30);
+    }
+    this.telemetry = {
+      ...this.telemetry,
+      recentLogs: [...this.logs],
+      updatedAt: Date.now(),
+    };
+    this.emitTelemetry();
+  }
+
+  public getVideo(): HTMLVideoElement | null {
+    return this.video;
+  }
+
+  public updateSettings(next: ExtensionSettings): void {
+    const latencyChanged = next.targetLatencySec !== this.settings.targetLatencySec;
+    const qualityPrefChanged = next.qualityPreference !== this.settings.qualityPreference;
+    const volumeChanged = next.volume !== this.settings.volume;
+    const mutedChanged = next.muted !== this.settings.muted;
+    this.settings = { ...next };
+
+    if (latencyChanged) {
+      this.latencyConfig = computeLatencyConfig(next.targetLatencySec);
+      if (this.hls) {
+        this.hls.config.liveSyncDuration = this.latencyConfig.liveSyncDuration;
+        this.hls.config.liveMaxLatencyDuration = this.latencyConfig.liveMaxLatencyDuration;
+      }
+    }
+
+    if (this.video) {
+      if (volumeChanged) this.video.volume = next.volume;
+      if (mutedChanged) this.video.muted = next.muted;
+      this.compressor.applySettings(next.compressor);
+    }
+
+    if (qualityPrefChanged && this.hls && this.hls.levels.length > 0) {
+      this.activeQualityOverride = null;
+      this.applyPreferredQuality(this.hls);
+    }
+  }
+
+  public resumeAudioContextIfNeeded(): void {
+    this.compressor.resumeIfNeeded();
+  }
+
+  public isCompressorActive(): boolean {
+    return this.compressor.isActive();
+  }
+
+  public async resetPlayer(): Promise<boolean> {
+    if (!this.channel || !this.video) return false;
+    this.interceptor.invalidateToken(this.channel);
+    return this.switchNode("reset-player");
+  }
+
+  public async start(channel: string, video: HTMLVideoElement): Promise<boolean> {
+    this.stop();
+
+    if (!Hls.isSupported()) {
+      this.updateTelemetry({
+        status: "error",
+        channel,
+        active: false,
+        lastError: "MediaSource / hls.js not supported in this browser",
+      });
+      return false;
+    }
+
+    this.channel = channel.toLowerCase();
+    this.video = video;
+    this.hasStartedPlaying = false;
+    this.activeQualityOverride = null;
+    this.dvrInfo = null;
+    this.dvrPlaylistCache = null;
+    this.dvrActive = false;
+    this.pendingDvrStartSec = null;
+    this.isSwitchingDvr = false;
+    this.nodeHealth.reset(false);
+
+    const abort = new AbortController();
+    this.sessionAbort = abort;
+    this.telemetry = {
+      ...createEmptyTelemetry(this.channel),
+      status: "loading",
+      active: true,
+    };
+    this.emitTelemetry();
+
+    // Apply persisted audio state & attach FFZ Web Audio compressor
+    video.volume = this.settings.volume;
+    video.muted = this.settings.muted;
+    this.compressor.attach(video, this.settings.compressor);
+
+    // Attach MAIN-world React fiber for twitch-anti-spoiler-extension compatibility!
+    attachAntiSpoilerFiber(video, {
+      getLatencySec: () => this.computeBroadcasterLatencySec(),
+      getDuration: () => Infinity,
+    });
+
+    this.bindVideoEvents(video);
+
+    const usherResult = await this.usherClient.fetchMasterPlaylist(this.channel, {
+      avoidNodes: this.nodeHealth.getBlacklistedNodes(),
+      waitForInterceptedMs: 900,
+      signal: abort.signal,
+    });
+
+    if (abort.signal.aborted || this.sessionAbort !== abort) {
+      return false;
+    }
+
+    if (usherResult.kind === "offline") {
+      this.updateTelemetry({
+        status: "offline",
+        active: false,
+        lastError: null,
+      });
+      this.stopHlsOnly();
+      this.callbacks.onOffline();
+      return false;
+    }
+
+    if (usherResult.kind === "error") {
+      this.updateTelemetry({
+        status: "error",
+        active: false,
+        lastError: usherResult.reason,
+      });
+      this.callbacks.onFatalFallback?.(usherResult.reason);
+      return false;
+    }
+
+    if (usherResult.node) {
+      this.nodeHealth.setCurrentNode(usherResult.node);
+    }
+
+    this.pushLog(
+      "info",
+      `Подключено: ${this.channel} (${usherResult.node ?? "edge"})`
+    );
+    this.mountHlsInstance(usherResult.masterUrl, usherResult.manifestText, usherResult.node);
+    this.startLoops();
+    void this.loadDvrInfoAsync(this.channel, abort);
+    return true;
+  }
+
+  private async loadDvrInfoAsync(channel: string, abort: AbortController): Promise<void> {
+    const info = await this.usherClient.fetchLiveDvrInfo(channel, abort.signal);
+    if (abort.signal.aborted || this.sessionAbort !== abort || !info) {
+      return;
+    }
+    this.dvrInfo = info;
+    const liveDur = this.computeLiveDurationSec();
+    this.updateTelemetry({
+      dvrAvailable: info.available,
+      streamCreatedAtMs: info.createdAtMs,
+      dvrDurationSec: liveDur,
+      dvrPositionSec: this.dvrActive ? (this.video?.currentTime ?? 0) : liveDur,
+    });
+  }
+
+  public computeLiveDurationSec(): number | null {
+    if (!this.dvrInfo) return null;
+    if (this.dvrInfo.createdAtMs !== null) {
+      return Math.max(
+        this.dvrInfo.lengthSeconds,
+        Math.floor((Date.now() - this.dvrInfo.createdAtMs) / 1000)
+      );
+    }
+    return this.dvrInfo.lengthSeconds > 0 ? this.dvrInfo.lengthSeconds : null;
+  }
+
+  public async seekToDvr(targetSec: number): Promise<boolean> {
+    const abort = this.sessionAbort;
+    if (!abort || !this.video || !this.channel || !this.dvrInfo?.available || !this.dvrInfo.vodId) {
+      return false;
+    }
+    if (this.isSwitchingDvr) return false;
+
+    const liveDur = this.computeLiveDurationSec() ?? this.dvrInfo.lengthSeconds;
+    // Seeking within 12s of the live edge returns smoothly to ultra-low-latency Live HLS!
+    if (targetSec >= liveDur - 12) {
+      return this.returnToLive();
+    }
+
+    const clamped = Math.max(0, Math.min(Math.max(0, liveDur - 12), Math.floor(targetSec)));
+
+    // Already in DVR mode: instant seek inside the loaded live-growing VOD playlist!
+    if (this.dvrActive && this.hls) {
+      this.video.currentTime = clamped;
+      this.video.playbackRate = 1.0;
+      if (this.video.paused) {
+        this.video.play().catch(() => {});
+      }
+      this.updateTelemetry({
+        dvrPositionSec: clamped,
+        dvrDurationSec: liveDur,
+      });
+      return true;
+    }
+
+    // Transition from Live HLS -> Live-growing DVR VOD HLS
+    this.isSwitchingDvr = true;
+    this.updateTelemetry({ status: "loading", lastError: null });
+
+    try {
+      let vodPlaylist = this.dvrPlaylistCache;
+      if (!vodPlaylist) {
+        vodPlaylist = await this.usherClient.fetchVodDvrPlaylist(
+          this.dvrInfo.vodId,
+          abort.signal
+        );
+        if (abort.signal.aborted || this.sessionAbort !== abort) return false;
+        if (!vodPlaylist) {
+          this.updateTelemetry({
+            status: this.hls ? "playing" : "error",
+            lastError: "Запись стрима временно недоступна",
+          });
+          return false;
+        }
+        this.dvrPlaylistCache = vodPlaylist;
+      }
+
+      this.dvrActive = true;
+      this.pendingDvrStartSec = clamped;
+      const offsetSec = Math.max(0, Math.round(liveDur - clamped));
+      this.pushLog("info", `Откат DVR: -${formatOffsetShort(offsetSec)}`);
+      this.mountHlsInstance(
+        vodPlaylist.masterUrl,
+        vodPlaylist.manifestText,
+        "dvr",
+        { dvrMode: true, startPosition: clamped }
+      );
+      this.updateTelemetry({
+        dvrActive: true,
+        dvrPositionSec: clamped,
+        dvrDurationSec: liveDur,
+      });
+      return true;
+    } finally {
+      if (this.sessionAbort === abort) {
+        this.isSwitchingDvr = false;
+      }
+    }
+  }
+
+  public async seekRelativeDvr(deltaSec: number): Promise<boolean> {
+    if (!this.dvrInfo?.available) return false;
+    const liveDur = this.computeLiveDurationSec() ?? this.dvrInfo.lengthSeconds;
+    const currentPos = this.dvrActive && this.video ? this.video.currentTime : liveDur;
+    return this.seekToDvr(currentPos + deltaSec);
+  }
+
+  public async returnToLive(): Promise<boolean> {
+    const abort = this.sessionAbort;
+    if (!abort || !this.video || !this.channel) return false;
+
+    if (!this.dvrActive) {
+      this.snapToLive();
+      return true;
+    }
+    if (this.isSwitchingDvr) return false;
+
+    this.isSwitchingDvr = true;
+    this.updateTelemetry({ status: "loading", lastError: null });
+
+    try {
+      const result = await this.usherClient.fetchMasterPlaylist(this.channel, {
+        avoidNodes: this.nodeHealth.getBlacklistedNodes(),
+        waitForInterceptedMs: 0,
+        signal: abort.signal,
+      });
+      if (abort.signal.aborted || this.sessionAbort !== abort) return false;
+      if (result.kind !== "live") {
+        this.updateTelemetry({ status: "error", lastError: result.reason });
+        return false;
+      }
+
+      this.dvrActive = false;
+      this.pendingDvrStartSec = null;
+      if (result.node) {
+        this.nodeHealth.setCurrentNode(result.node);
+      }
+      this.pushLog("info", `Возврат в прямой эфир (${result.node ?? "edge"})`);
+      this.mountHlsInstance(result.masterUrl, result.manifestText, result.node);
+      this.updateTelemetry({
+        dvrActive: false,
+        dvrPositionSec: this.computeLiveDurationSec(),
+      });
+      return true;
+    } finally {
+      if (this.sessionAbort === abort) {
+        this.isSwitchingDvr = false;
+      }
+    }
+  }
+
+  public stop(): void {
+    if (this.sessionAbort) {
+      this.sessionAbort.abort();
+      this.sessionAbort = null;
+    }
+
+    this.stopLoops();
+    this.stopHlsOnly();
+    this.compressor.detach();
+    this.unbindVideoEvents();
+
+    if (this.video) {
+      detachAntiSpoilerFiber(this.video);
+      try {
+        this.video.pause();
+        this.video.removeAttribute("src");
+        this.video.load();
+      } catch {
+        // ignore
+      }
+      this.video = null;
+    }
+
+    this.prefetchedManifest.clear();
+    this.isSwitchingNode = false;
+    this.isSwitchingDvr = false;
+    this.hasStartedPlaying = false;
+    this.channel = null;
+    this.dvrInfo = null;
+    this.dvrPlaylistCache = null;
+    this.dvrActive = false;
+    this.pendingDvrStartSec = null;
+    this.logs = [];
+    this.telemetry = createEmptyTelemetry(null);
+  }
+
+  public async switchNode(reason = "manual"): Promise<boolean> {
+    const abort = this.sessionAbort;
+    if (!this.channel || !this.video || !abort || this.isSwitchingNode) {
+      return false;
+    }
+
+    this.isSwitchingNode = true;
+    const prevNode = this.nodeHealth.getCurrentNode();
+    this.nodeHealth.markNodeAvoided(prevNode);
+
+    this.updateTelemetry({
+      status: "switching-node",
+      lastError: null,
+    });
+
+    try {
+      const avoid = this.nodeHealth.getBlacklistedNodes();
+      const result = await this.usherClient.fetchMasterPlaylist(this.channel, {
+        avoidNodes: avoid,
+        forceFreshToken:
+          reason === "fatal-network-error" || reason === "reset-player",
+        maxNodeProbes: 4,
+        waitForInterceptedMs: 0,
+        signal: abort.signal,
+      });
+
+      if (abort.signal.aborted || this.sessionAbort !== abort || !this.video) {
+        return false;
+      }
+
+      if (result.kind === "offline") {
+        this.updateTelemetry({ status: "offline", active: false });
+        this.callbacks.onOffline();
+        return false;
+      }
+
+      if (result.kind !== "live") {
+        const isFatal = reason === "fatal-network-error";
+        this.updateTelemetry({
+          status: !isFatal && this.hls ? "playing" : "error",
+          lastError: result.reason,
+        });
+        if (isFatal) {
+          this.callbacks.onFatalFallback?.(result.reason);
+        }
+        return false;
+      }
+
+      if (result.node) {
+        this.nodeHealth.setCurrentNode(result.node);
+      }
+
+      this.telemetry.nodeSwitches += 1;
+      const reasonRu =
+        reason === "node-degraded"
+          ? "деградация"
+          : reason === "node-failure" || reason === "fatal-network-error"
+            ? "ошибка сети"
+            : reason === "reset-player"
+              ? "сброс плеера"
+              : "вручную";
+      this.pushLog(
+        "node-switch",
+        `Нода: ${prevNode ?? "?"} → ${result.node ?? "?"} (${reasonRu})`
+      );
+      this.mountHlsInstance(result.masterUrl, result.manifestText, result.node);
+      this.emitTelemetry();
+      return true;
+    } finally {
+      if (this.sessionAbort === abort) {
+        this.isSwitchingNode = false;
+      }
+    }
+  }
+
+  public setQuality(index: number, preference?: QualityPreference): void {
+    if (!this.hls) return;
+
+    if (preference) {
+      this.settings.qualityPreference = preference;
+    }
+
+    if (index < 0) {
+      // Auto ABR
+      this.activeQualityOverride = -1;
+      this.hls.currentLevel = -1;
+      this.hls.nextLevel = -1;
+      this.hls.loadLevel = -1;
+      this.updateTelemetry({
+        qualityIndex: -1,
+        qualityLabel: "Auto",
+      });
+      return;
+    }
+
+    if (index >= 0 && index < this.hls.levels.length) {
+      this.activeQualityOverride = index;
+      // Lock level strictly so hls.js never drops to 160p!
+      this.hls.currentLevel = index;
+      this.hls.nextLevel = index;
+      this.hls.loadLevel = index;
+
+      const opt = this.telemetry.qualities.find((q) => q.index === index);
+      this.updateTelemetry({
+        qualityIndex: index,
+        qualityLabel: opt ? opt.label : formatLevelLabel(this.hls.levels[index], false),
+      });
+    }
+  }
+
+  public snapToLive(): void {
+    if (this.dvrActive) {
+      void this.returnToLive();
+      return;
+    }
+    if (!this.video || !this.hls) return;
+    const target = this.hls.liveSyncPosition;
+    if (typeof target === "number" && Number.isFinite(target) && target > 0) {
+      this.video.currentTime = target;
+      this.video.playbackRate = 1.0;
+    }
+    if (this.video.paused) {
+      this.video.play().catch(() => {});
+    }
+  }
+
+  public togglePlayPause(): void {
+    if (!this.video) return;
+    if (this.video.paused) {
+      if (this.dvrActive) {
+        this.video.play().catch(() => {});
+      } else {
+        this.snapToLive();
+      }
+    } else {
+      this.video.pause();
+    }
+  }
+
+  private mountHlsInstance(
+    masterUrl: string,
+    manifestText: string,
+    initialNode: string | null,
+    mountOpts: { dvrMode?: boolean; startPosition?: number } = {}
+  ): void {
+    if (!this.video) return;
+    const isDvr = Boolean(mountOpts.dvrMode);
+
+    this.hasStartedPlaying = false;
+    this.stopHlsOnly();
+    this.prefetchedManifest.clear();
+    this.prefetchedManifest.set(masterUrl, manifestText);
+
+    let hlsRef: Hls | null = null;
+    const ResilientLoaderClass = createResilientLoaderClass({
+      getSegmentStallTimeoutMs: () => this.settings.stallTimeoutMs,
+      getPlaylistTimeoutMs: () => this.settings.playlistTimeoutMs,
+      maxHedgedAttempts: 3,
+      segmentHardTimeoutMs: 5000,
+      playlistHardTimeoutMs: 3500,
+      fetchFn: (input, init) => this.interceptor.getTransportFetch()(input, init),
+      consumePrefetchedManifest: (url) => {
+        const cached = this.prefetchedManifest.get(url);
+        if (cached !== undefined) {
+          this.prefetchedManifest.delete(url);
+          return cached;
+        }
+        return null;
+      },
+      onStallTrigger: (event) => {
+        if (!hlsRef || this.hls !== hlsRef) return;
+        this.telemetry.stallTriggers += 1;
+        const what = event.kind === "playlist" ? "плейлист" : "сегмент";
+        const sizeInfo =
+          event.phase === "stream" && event.bytesSoFar > 0
+            ? `, ${Math.round(event.bytesSoFar / 1024)}КБ`
+            : ", TTFB";
+        this.pushLog(
+          "watchdog",
+          `Watchdog: ${what} завис (${event.elapsedMs}мс${sizeInfo}) → дубль`
+        );
+      },
+      onLoadComplete: (event) => {
+        if (!hlsRef || this.hls !== hlsRef) return;
+        if (event.kind === "playlist") {
+          const observedNode = this.nodeHealth.observeUrl(event.url);
+          if (observedNode) {
+            this.telemetry.node = observedNode;
+          }
+          this.telemetry.playlistRttMs = Math.round(event.durationMs);
+        }
+        if (event.hedgedWin) {
+          this.telemetry.hedgedWins += 1;
+          const what = event.kind === "playlist" ? "плейлист" : "сегмент";
+          this.pushLog(
+            "hedge-win",
+            `Спасён ${what} (Hedge #${event.winnerAttempt}, ${Math.round(event.durationMs)}мс)`
+          );
+          // Only penalize node health when a hedged retry actually BEAT a stalled primary
+          // (avoids false node switches from harmless proxy RTT jitter where primary still won).
+          const reason =
+            event.kind === "playlist" ? "playlist-stall" : "segment-stall";
+          const shouldSwitch = this.nodeHealth.recordDegradation(reason);
+          if (shouldSwitch && this.settings.autoSwitchNode && !this.isSwitchingNode) {
+            void this.switchNode("node-degraded");
+          }
+        }
+      },
+      onLoadFailure: (event) => {
+        if (!hlsRef || this.hls !== hlsRef) return;
+        if (event.code === 404) return;
+        const what = event.kind === "playlist" ? "плейлист" : "сегмент";
+        const detail = event.timedOut
+          ? "таймаут"
+          : event.code > 0
+            ? `HTTP ${event.code}`
+            : "обрыв";
+        this.pushLog("error", `Дроп (${what}): ${detail}`);
+        const reason =
+          event.kind === "playlist" ? "playlist-error" : "segment-error";
+        const shouldSwitch = this.nodeHealth.recordDegradation(reason);
+        if (shouldSwitch && this.settings.autoSwitchNode && !this.isSwitchingNode) {
+          void this.switchNode("node-failure");
+        }
+      },
+    });
+
+    const hls = new Hls({
+      loader: ResilientLoaderClass,
+      enableWorker: true,
+      lowLatencyMode: false,
+      startPosition: isDvr && typeof mountOpts.startPosition === "number" ? mountOpts.startPosition : -1,
+      liveSyncDuration: isDvr ? undefined : this.latencyConfig.liveSyncDuration,
+      liveMaxLatencyDuration: isDvr ? undefined : this.latencyConfig.liveMaxLatencyDuration,
+      // Let our broadcaster-latency guard control smooth catch-up rate so hls.js's
+      // extrapolated edge latency never fights or drains the hedged-retry buffer cushion.
+      maxLiveSyncPlaybackRate: 1.0,
+      liveDurationInfinity: !isDvr,
+      maxBufferLength: isDvr ? 24 : 10,
+      maxMaxBufferLength: isDvr ? 36 : 15,
+      backBufferLength: isDvr ? 30 : 15,
+      maxBufferHole: 0.5,
+      nudgeOffset: 0.1,
+      nudgeMaxRetry: 5,
+      capLevelToPlayerSize: false,
+      testBandwidth: false,
+      manifestLoadPolicy: {
+        default: {
+          maxTimeToFirstByteMs: 3500,
+          maxLoadTimeMs: 4000,
+          timeoutRetry: { maxNumRetry: 2, retryDelayMs: 250, maxRetryDelayMs: 1000 },
+          errorRetry: { maxNumRetry: 2, retryDelayMs: 300, maxRetryDelayMs: 1000 },
+        },
+      },
+      playlistLoadPolicy: {
+        default: {
+          maxTimeToFirstByteMs: 3000,
+          maxLoadTimeMs: 3500,
+          timeoutRetry: { maxNumRetry: 3, retryDelayMs: 200, maxRetryDelayMs: 1000 },
+          errorRetry: { maxNumRetry: 3, retryDelayMs: 250, maxRetryDelayMs: 1000 },
+        },
+      },
+      fragLoadPolicy: {
+        default: {
+          maxTimeToFirstByteMs: 4000,
+          maxLoadTimeMs: 5000,
+          timeoutRetry: { maxNumRetry: 2, retryDelayMs: 150, maxRetryDelayMs: 800 },
+          errorRetry: { maxNumRetry: 2, retryDelayMs: 200, maxRetryDelayMs: 800 },
+        },
+      },
+    });
+
+    hlsRef = hls;
+    this.hls = hls;
+
+    hls.on(Events.MANIFEST_PARSED, () => {
+      if (this.hls !== hls) return;
+      const qualities = buildQualityOptions(hls.levels);
+      this.telemetry.qualities = qualities;
+      this.applyPreferredQuality(hls);
+
+      if (this.video) {
+        this.video.play().catch(() => {
+          // If autoplay with sound is blocked by Chrome policy, start muted gracefully
+          if (this.video && !this.video.muted) {
+            this.video.muted = true;
+            this.video.play().catch(() => {});
+          }
+        });
+      }
+      this.emitTelemetry();
+    });
+
+    hls.on(Events.LEVEL_SWITCHED, (_event, data) => {
+      if (this.hls !== hls) return;
+      const opt = this.telemetry.qualities.find((q) => q.index === data.level);
+      if (opt) {
+        this.telemetry.qualityLabel =
+          this.activeQualityOverride === -1 ? `Auto (${opt.label})` : opt.label;
+      }
+    });
+
+    hls.on(Events.ERROR, (_event, data: ErrorData) => {
+      if (this.hls !== hls || !data.fatal) return;
+
+      if (data.type === ErrorTypes.MEDIA_ERROR) {
+        const now = Date.now();
+        if (now - this.lastMediaRecoveryAt > 3000) {
+          this.lastMediaRecoveryAt = now;
+          hls.recoverMediaError();
+          return;
+        }
+      }
+
+      if (data.type === ErrorTypes.NETWORK_ERROR) {
+        if (!this.isSwitchingNode) {
+          void this.switchNode("fatal-network-error");
+        }
+        return;
+      }
+
+      this.updateTelemetry({
+        status: "error",
+        lastError: `${data.type}: ${data.details}`,
+      });
+    });
+
+    hls.attachMedia(this.video);
+    hls.on(Events.MEDIA_ATTACHED, () => {
+      if (this.hls !== hls) return;
+      hls.loadSource(masterUrl);
+    });
+
+    this.updateTelemetry({
+      node: initialNode ?? this.nodeHealth.getCurrentNode(),
+      status: "loading",
+      active: true,
+    });
+  }
+
+  private applyPreferredQuality(hls: Hls): void {
+    const options = buildQualityOptions(hls.levels);
+    this.telemetry.qualities = options;
+
+    if (options.length === 0) return;
+
+    if (this.activeQualityOverride !== null) {
+      this.setQuality(this.activeQualityOverride);
+      return;
+    }
+
+    const pref = this.settings.qualityPreference;
+    if (pref === "auto") {
+      this.setQuality(-1, "auto");
+      return;
+    }
+
+    const sourceOpt = options.find((o) => o.isSource) ?? options[0];
+
+    if (pref === "source") {
+      this.setQuality(sourceOpt.index, "source");
+      return;
+    }
+
+    const targetHeight = pref === "1080p60" ? 1080 : 720;
+    const exactMatch =
+      options.find((o) => o.height === targetHeight && o.fps >= 50) ??
+      options.find((o) => o.height === targetHeight) ??
+      sourceOpt;
+
+    this.setQuality(exactMatch.index, pref);
+  }
+
+  private bindVideoEvents(video: HTMLVideoElement): void {
+    this.unbindVideoEvents();
+
+    const onPlaying = () => {
+      this.hasStartedPlaying = true;
+      if (!this.isSwitchingNode) {
+        this.updateTelemetry({ status: "playing", lastError: null });
+      }
+    };
+
+    const onWaiting = () => {
+      if (
+        this.hasStartedPlaying &&
+        !this.isSwitchingNode &&
+        !video.paused &&
+        !video.seeking &&
+        video.readyState < 3
+      ) {
+        this.telemetry.realStalls += 1;
+        const buf = this.computeForwardBufferSec();
+        this.pushLog("stall", `Буферизация (waiting, буфер ${buf.toFixed(1)}с)`);
+      }
+    };
+
+    video.addEventListener("playing", onPlaying);
+    video.addEventListener("waiting", onWaiting);
+
+    this.videoListeners = [
+      () => video.removeEventListener("playing", onPlaying),
+      () => video.removeEventListener("waiting", onWaiting),
+    ];
+  }
+
+  private unbindVideoEvents(): void {
+    for (const off of this.videoListeners) {
+      off();
+    }
+    this.videoListeners = [];
+  }
+
+  private startLoops(): void {
+    this.stopLoops();
+
+    this.guardTimer = setInterval(() => {
+      this.tickLatencyGuard();
+    }, 800);
+
+    this.telemetryTimer = setInterval(() => {
+      this.refreshAndEmitTelemetry();
+    }, 500);
+  }
+
+  private stopLoops(): void {
+    if (this.guardTimer !== null) {
+      clearInterval(this.guardTimer);
+      this.guardTimer = null;
+    }
+    if (this.telemetryTimer !== null) {
+      clearInterval(this.telemetryTimer);
+      this.telemetryTimer = null;
+    }
+  }
+
+  private tickLatencyGuard(): void {
+    if (!this.video || !this.hls || this.dvrActive) return;
+
+    const effectiveLatency = this.computeBroadcasterLatencySec();
+    const bufferSec = this.computeForwardBufferSec();
+    const action = evaluateLatencyGuard({
+      effectiveLatencySec: effectiveLatency,
+      bufferSec,
+      currentTime: this.video.currentTime,
+      liveSyncPosition: this.hls.liveSyncPosition,
+      paused: this.video.paused,
+      currentPlaybackRate: this.video.playbackRate,
+      config: this.latencyConfig,
+    });
+
+    if (action.type === "seek-live") {
+      this.video.currentTime = action.targetTime;
+      this.video.playbackRate = 1.0;
+    } else if (action.type === "set-rate") {
+      this.video.playbackRate = action.rate;
+    }
+  }
+
+  private refreshAndEmitTelemetry(): void {
+    const liveEdgeLatency = this.dvrActive ? null : this.computeLiveEdgeLatencySec();
+    const broadcasterLatency = this.computeBroadcasterLatencySec();
+    const bufferSec = this.computeForwardBufferSec();
+    const liveDur = this.computeLiveDurationSec();
+    const rawVideoPos = Math.max(0, Math.floor(this.video?.currentTime ?? 0));
+    if (this.dvrActive && rawVideoPos > 0) {
+      this.pendingDvrStartSec = null;
+    }
+    const dvrPos = this.dvrActive
+      ? (rawVideoPos > 0 ? rawVideoPos : (this.pendingDvrStartSec ?? 0))
+      : liveDur;
+
+    this.telemetry = {
+      ...this.telemetry,
+      node: this.dvrActive ? "dvr" : (this.nodeHealth.getCurrentNode() ?? this.telemetry.node),
+      broadcasterLatencySec: broadcasterLatency,
+      liveEdgeLatencySec: liveEdgeLatency,
+      bufferSec,
+      compressorActive: this.compressor.isActive(),
+      compressorReductionDb: this.compressor.getReductionDb(),
+      dvrAvailable: Boolean(this.dvrInfo?.available),
+      dvrActive: this.dvrActive,
+      streamCreatedAtMs: this.dvrInfo?.createdAtMs ?? null,
+      dvrDurationSec: liveDur,
+      dvrPositionSec: dvrPos,
+      updatedAt: Date.now(),
+    };
+    this.emitTelemetry();
+  }
+
+  private computeLiveEdgeLatencySec(): number | null {
+    if (!this.hls) return null;
+    const lat = this.hls.latency;
+    if (typeof lat === "number" && Number.isFinite(lat) && lat >= 0) {
+      return Math.round(lat * 100) / 100;
+    }
+    return null;
+  }
+
+  private computeBroadcasterLatencySec(): number | null {
+    if (!this.hls) return null;
+
+    const playingDate = this.hls.playingDate;
+    if (playingDate instanceof Date) {
+      const diffSec = (Date.now() - playingDate.getTime()) / 1000;
+      const maxCap = this.dvrActive ? 86_400 : 300;
+      if (Number.isFinite(diffSec) && diffSec >= 0 && diffSec < maxCap) {
+        return Math.round(diffSec * 100) / 100;
+      }
+    }
+
+    if (this.dvrActive && this.video) {
+      const liveDur = this.computeLiveDurationSec();
+      if (liveDur !== null) {
+        return Math.max(0, Math.round((liveDur - this.video.currentTime) * 100) / 100);
+      }
+    }
+
+    return this.computeLiveEdgeLatencySec();
+  }
+
+  private computeForwardBufferSec(): number {
+    if (!this.video) return 0;
+    const { buffered, currentTime } = this.video;
+    for (let i = 0; i < buffered.length; i++) {
+      const start = buffered.start(i);
+      const end = buffered.end(i);
+      if (currentTime >= start - 0.1 && currentTime <= end + 0.1) {
+        return Math.max(0, Math.round((end - currentTime) * 100) / 100);
+      }
+    }
+    return 0;
+  }
+
+  private stopHlsOnly(): void {
+    if (this.hls) {
+      try {
+        this.hls.destroy();
+      } catch {
+        // ignore
+      }
+      this.hls = null;
+    }
+  }
+
+  private updateTelemetry(patch: Partial<PlayerTelemetry>): void {
+    this.telemetry = {
+      ...this.telemetry,
+      ...patch,
+      updatedAt: Date.now(),
+    };
+    this.emitTelemetry();
+  }
+
+  private emitTelemetry(): void {
+    this.callbacks.onTelemetry({ ...this.telemetry, recentLogs: [...this.logs] });
+  }
+}
+
+export function buildQualityOptions(levels: Level[]): QualityOption[] {
+  if (!levels || levels.length === 0) return [];
+
+  // Filter out audio-only (height === 0) for video quality dropdown unless all are 0
+  const indexed = levels.map((lvl, index) => ({ lvl, index }));
+  const videoOnly = indexed.filter((x) => (x.lvl.height || 0) > 0);
+  const list = videoOnly.length > 0 ? videoOnly : indexed;
+
+  // Sort highest resolution -> highest fps -> highest bitrate
+  const sorted = [...list].sort((a, b) => {
+    const hDiff = (b.lvl.height || 0) - (a.lvl.height || 0);
+    if (hDiff !== 0) return hDiff;
+    const fDiff = (b.lvl.frameRate || 0) - (a.lvl.frameRate || 0);
+    if (fDiff !== 0) return fDiff;
+    return (b.lvl.bitrate || 0) - (a.lvl.bitrate || 0);
+  });
+
+  const highestIndex = sorted[0]?.index ?? 0;
+
+  return sorted.map(({ lvl, index }) => {
+    const isSource =
+      index === highestIndex ||
+      String(lvl.attrs?.VIDEO || "").toLowerCase() === "chunked";
+    return {
+      index,
+      label: formatLevelLabel(lvl, isSource),
+      height: lvl.height || 0,
+      fps: Math.round(lvl.frameRate || 0),
+      bitrate: lvl.bitrate || 0,
+      isSource,
+    };
+  });
+}
+
+function formatLevelLabel(lvl: Level, isSource: boolean): string {
+  const height = lvl.height || 0;
+  const fps = Math.round(lvl.frameRate || 0);
+  const fpsSuffix = fps >= 45 ? String(fps) : "";
+  const base = height > 0 ? `${height}p${fpsSuffix}` : lvl.name || "Audio";
+  return isSource ? `${base} (Source)` : base;
+}
+
+function formatOffsetShort(totalSec: number): string {
+  const s = Math.max(0, Math.floor(totalSec));
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const secs = s % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+}
