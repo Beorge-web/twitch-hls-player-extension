@@ -57,7 +57,7 @@ function ensureUiStyles(): void {
       inset: 0;
       width: 100%;
       height: 100%;
-      z-index: 25;
+      z-index: 9999;
       background: #000;
       overflow: hidden;
       user-select: none;
@@ -128,12 +128,15 @@ function ensureUiStyles(): void {
       opacity: 0;
       pointer-events: none;
     }
-    /* Top row: uptime + В ЭФИРЕ + full-width purple DVR seekbar */
+    /* Top row: uptime + В ЭФИРЕ + full-width purple DVR seekbar (ONLY shown when DVR archive exists!) */
     .thp-timeline-section {
-      display: flex;
+      display: none;
       flex-direction: column;
       gap: 4px;
       width: 100%;
+    }
+    .thp-timeline-section.available {
+      display: flex;
     }
     .thp-timeline-meta {
       display: flex;
@@ -221,35 +224,35 @@ function ensureUiStyles(): void {
       position: absolute;
       top: 50%;
       left: 100%;
-      width: 12px;
-      height: 12px;
+      width: 13px;
+      height: 13px;
       border-radius: 50%;
       background: #fff;
-      border: 2px solid #9146ff;
-      transform: translate(-50%, -50%) scale(0);
+      box-shadow: 0 0 4px rgba(0, 0, 0, 0.7);
+      transform: translate(-50%, -50%) scale(1);
       transition: transform 0.12s ease;
       pointer-events: none;
     }
     .thp-seekbar-wrap:not(.readonly):hover .thp-seekbar-thumb,
     .thp-seekbar-wrap.dragging .thp-seekbar-thumb {
-      transform: translate(-50%, -50%) scale(1);
+      transform: translate(-50%, -50%) scale(1.18);
     }
     .thp-seek-tooltip {
       position: absolute;
-      bottom: 18px;
+      bottom: 20px;
       transform: translateX(-50%);
-      padding: 3px 7px;
-      border-radius: 4px;
-      background: rgba(14, 14, 16, 0.94);
-      border: 1px solid rgba(255, 255, 255, 0.18);
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(14, 14, 16, 0.92);
       color: #fff;
-      font-size: 11px;
+      font-size: 12.5px;
       font-weight: 700;
       font-variant-numeric: tabular-nums;
       white-space: nowrap;
       pointer-events: none;
       opacity: 0;
-      transition: opacity 0.1s ease;
+      transition: opacity 0.08s ease;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.6);
     }
     .thp-seek-tooltip.visible {
       opacity: 1;
@@ -610,6 +613,7 @@ export class PlayerUi {
   private settingsSnapshot: ExtensionSettings | null = null;
 
   // Timeline / DVR elements
+  private timelineSection: HTMLDivElement | null = null;
   private timeDisplayEl: HTMLSpanElement | null = null;
   private liveBadgeBtn: HTMLButtonElement | null = null;
   private liveBadgeText: HTMLSpanElement | null = null;
@@ -656,8 +660,6 @@ export class PlayerUi {
   private activeQualityIndex = -1;
   private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
   private fsHandler: (() => void) | null = null;
-  private docMouseMoveHandler: ((e: MouseEvent) => void) | null = null;
-  private docMouseUpHandler: ((e: MouseEvent) => void) | null = null;
 
   constructor(actions: PlayerUiActions) {
     this.actions = actions;
@@ -799,11 +801,10 @@ export class PlayerUi {
       const ratio = calcRatioFromClientX(clientX);
       const targetSec = Math.floor(ratio * this.dvrDurationSec);
       const offsetSec = Math.max(0, Math.floor(this.dvrDurationSec - targetSec));
-      seekTooltip.style.left = `${(ratio * 100).toFixed(2)}%`;
+      const clampedPct = Math.min(96, Math.max(4, ratio * 100));
+      seekTooltip.style.left = `${clampedPct.toFixed(2)}%`;
       seekTooltip.textContent =
-        offsetSec <= 12
-          ? `${formatHms(this.dvrDurationSec)} · В ЭФИРЕ`
-          : `${formatHms(targetSec)} (-${formatShortOffset(offsetSec)})`;
+        offsetSec <= 12 ? "В ЭФИРЕ" : `-${formatOffsetColon(offsetSec)}`;
       seekTooltip.classList.add("visible");
 
       if (this.isDraggingSeek) {
@@ -812,43 +813,51 @@ export class PlayerUi {
       }
     };
 
-    seekbarWrap.addEventListener("mousemove", (e: MouseEvent) => {
+    seekbarWrap.addEventListener("pointermove", (e: PointerEvent) => {
       updateHoverPreview(e.clientX);
     });
-    seekbarWrap.addEventListener("mouseleave", () => {
+    seekbarWrap.addEventListener("pointerleave", () => {
       if (!this.isDraggingSeek) {
         seekTooltip.classList.remove("visible");
       }
     });
-    seekbarWrap.addEventListener("mousedown", (e: MouseEvent) => {
+    seekbarWrap.addEventListener("pointerdown", (e: PointerEvent) => {
       if (e.button !== 0) return;
-      if (!this.dvrAvailable || this.dvrDurationSec <= 0) {
-        this.showToast("Запись стрима недоступна на этом канале");
-        return;
-      }
+      if (!this.dvrAvailable || this.dvrDurationSec <= 0) return;
       e.preventDefault();
+      e.stopPropagation();
       this.isDraggingSeek = true;
       seekbarWrap.classList.add("dragging");
+      try {
+        seekbarWrap.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
       updateHoverPreview(e.clientX);
     });
-
-    this.docMouseMoveHandler = (e: MouseEvent) => {
+    seekbarWrap.addEventListener("pointerup", (e: PointerEvent) => {
       if (!this.isDraggingSeek) return;
-      updateHoverPreview(e.clientX);
-    };
-    this.docMouseUpHandler = (e: MouseEvent) => {
-      if (!this.isDraggingSeek) return;
+      e.stopPropagation();
       this.isDraggingSeek = false;
       seekbarWrap.classList.remove("dragging");
       seekTooltip.classList.remove("visible");
+      try {
+        seekbarWrap.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
       if (this.dvrAvailable && this.dvrDurationSec > 0) {
         const ratio = calcRatioFromClientX(e.clientX);
         const targetSec = Math.floor(ratio * this.dvrDurationSec);
         this.actions.onSeekDvr(targetSec);
       }
-    };
-    document.addEventListener("mousemove", this.docMouseMoveHandler);
-    document.addEventListener("mouseup", this.docMouseUpHandler);
+    });
+    seekbarWrap.addEventListener("pointercancel", () => {
+      if (!this.isDraggingSeek) return;
+      this.isDraggingSeek = false;
+      seekbarWrap.classList.remove("dragging");
+      seekTooltip.classList.remove("visible");
+    });
 
     timelineSection.append(timelineMeta, seekbarWrap);
 
@@ -1183,6 +1192,7 @@ export class PlayerUi {
 
     this.root = root;
     this.video = video;
+    this.timelineSection = timelineSection;
     this.timeDisplayEl = timeDisplay;
     this.liveBadgeBtn = liveBadgeBtn;
     this.liveBadgeText = liveBadgeText;
@@ -1259,14 +1269,6 @@ export class PlayerUi {
       document.removeEventListener("fullscreenchange", this.fsHandler);
       this.fsHandler = null;
     }
-    if (this.docMouseMoveHandler) {
-      document.removeEventListener("mousemove", this.docMouseMoveHandler);
-      this.docMouseMoveHandler = null;
-    }
-    if (this.docMouseUpHandler) {
-      document.removeEventListener("mouseup", this.docMouseUpHandler);
-      this.docMouseUpHandler = null;
-    }
     if (this.root) {
       this.root.remove();
       this.root = null;
@@ -1277,6 +1279,7 @@ export class PlayerUi {
     }
     this.video = null;
     this.container = null;
+    this.timelineSection = null;
     this.timeDisplayEl = null;
     this.liveBadgeBtn = null;
     this.liveBadgeText = null;
@@ -1335,15 +1338,20 @@ export class PlayerUi {
       this.spinner.classList.toggle("visible", showSpinner);
     }
 
-    // Update DVR timeline bar & timestamp
-    this.dvrAvailable = t.dvrAvailable;
+    // Update DVR timeline bar & timestamp (ONLY visible when stream has an active VOD recording!)
+    const showDvrTimeline = Boolean(t.dvrAvailable && (t.dvrDurationSec ?? 0) > 0);
+    this.dvrAvailable = showDvrTimeline;
     this.dvrDurationSec = t.dvrDurationSec ?? 0;
 
+    if (this.timelineSection) {
+      this.timelineSection.classList.toggle("available", showDvrTimeline);
+    }
+
     if (this.seekbarWrap) {
-      this.seekbarWrap.classList.toggle("readonly", !t.dvrAvailable);
-      this.seekbarWrap.title = t.dvrAvailable
+      this.seekbarWrap.classList.toggle("readonly", !showDvrTimeline);
+      this.seekbarWrap.title = showDvrTimeline
         ? "Перемотка назад по записи стрима (DVR) · Стрелки ← / → (±10с)"
-        : "Запись стрима отключена автором";
+        : "";
     }
 
     const posSec = t.dvrPositionSec ?? t.dvrDurationSec ?? 0;
@@ -1803,6 +1811,15 @@ function formatShortOffset(totalSec: number): string {
   const secs = s % 60;
   const pad = (n: number) => String(n).padStart(2, "0");
   return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+}
+
+function formatOffsetColon(totalSec: number): string {
+  const s = Math.max(0, Math.floor(totalSec));
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const secs = s % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `0:${pad(mins)}:${pad(secs)}`;
 }
 
 function isEditableTarget(target: EventTarget | null): boolean {

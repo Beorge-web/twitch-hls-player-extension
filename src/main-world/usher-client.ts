@@ -290,16 +290,53 @@ export class UsherClient {
     signal?: AbortSignal
   ): Promise<T | null> {
     if (signal?.aborted) return null;
-    const auth = this.interceptor.getAuthHeaders();
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      "Client-ID": auth.clientId || PUBLIC_TWITCH_WEB_CLIENT_ID,
-    };
-    if (auth.authorization) headers["Authorization"] = auth.authorization;
-    if (auth.clientIntegrity) headers["Client-Integrity"] = auth.clientIntegrity;
-    if (auth.deviceId) headers["X-Device-Id"] = auth.deviceId;
-    if (auth.clientSessionId) headers["Client-Session-Id"] = auth.clientSessionId;
 
+    const auth = this.interceptor.getAuthHeaders();
+    const hasCustomAuth = Boolean(auth.authorization || auth.clientIntegrity);
+
+    // Attempt 1: with user's captured auth headers (supports subscriber-only VODs / Turbo)
+    if (hasCustomAuth) {
+      const authedHeaders: Record<string, string> = {
+        "Content-Type": "application/json",
+        "Client-ID": auth.clientId || PUBLIC_TWITCH_WEB_CLIENT_ID,
+      };
+      if (auth.authorization) authedHeaders["Authorization"] = auth.authorization;
+      if (auth.clientIntegrity) authedHeaders["Client-Integrity"] = auth.clientIntegrity;
+      if (auth.deviceId) authedHeaders["X-Device-Id"] = auth.deviceId;
+      if (auth.clientSessionId) authedHeaders["Client-Session-Id"] = auth.clientSessionId;
+
+      const authedRes = await this.sendGqlOnce<T & { errors?: unknown[]; data?: unknown }>(
+        payload,
+        authedHeaders,
+        "include",
+        signal
+      );
+      if (authedRes && authedRes.data && (!authedRes.errors || authedRes.errors.length === 0)) {
+        return authedRes;
+      }
+      if (signal?.aborted) return null;
+    }
+
+    // Attempt 2 (or primary for logged-out): clean public Twitch web Client-ID without Client-Integrity
+    // Avoids GQL rejecting non-persisted queries when Client-Integrity is stale or strict.
+    return this.sendGqlOnce<T>(
+      payload,
+      {
+        "Content-Type": "application/json",
+        "Client-ID": PUBLIC_TWITCH_WEB_CLIENT_ID,
+      },
+      "omit",
+      signal
+    );
+  }
+
+  private async sendGqlOnce<T>(
+    payload: Record<string, unknown>,
+    headers: Record<string, string>,
+    credentials: RequestCredentials,
+    signal?: AbortSignal
+  ): Promise<T | null> {
+    if (signal?.aborted) return null;
     const rawFetch = this.interceptor.getRawFetch();
     const controller = new AbortController();
     const onAbort = () => controller.abort();
@@ -311,7 +348,7 @@ export class UsherClient {
         method: "POST",
         headers,
         body: JSON.stringify(payload),
-        credentials: "include",
+        credentials,
         signal: controller.signal,
       });
       if (!res.ok) return null;
