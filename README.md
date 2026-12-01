@@ -1,6 +1,6 @@
 # Twitch Resilient HLS Player
 
-A Chrome Extension (Manifest V3) that seamlessly replaces the live video playback engine on Twitch with a locally bundled [`hls.js`](https://github.com/video-dev/hls.js) engine and a custom **`ResilientHlsLoader`** — keeping the rest of Twitch completely intact (chat, FrankerFaceZ, 7TV, SPA navigation, VODs/Clips on the native player, Twitch Turbo, and compatibility with `twitch-anti-spoiler-extension`).
+A Chrome Extension (Manifest V3) that seamlessly replaces the live video playback engine on Twitch with a locally bundled [`hls.js`](https://github.com/video-dev/hls.js) engine and a custom **`ResilientHlsLoader`** — keeping the rest of Twitch completely intact (chat, FrankerFaceZ, 7TV, SPA navigation, VODs/Clips on the native player, and Twitch Turbo).
 
 ## Problem & Goal
 
@@ -30,7 +30,7 @@ www.twitch.tv/<channel>
   │   ├── HlsPlayerEngine        → hls.js + ResilientHlsLoader + NodeHealthTracker + LatencyGuard
   │   ├── AudioCompressor        → Web Audio DynamicsCompressorNode + GainNode (FFZ pipeline)
   │   ├── NativePlayerGuard      → Pauses/hides native IVS player & controls native Theater Mode
-  │   ├── AntiSpoilerCompat      → Exposes MAIN-world synthetic React fiber latency telemetry
+  │   ├── PlayerTelemetryBridge  → Exposes standard live latency metadata on the <video> element
   │   └── PlayerUi               → Native-styled light-DOM <video>, DVR seekbar, HUD & hotkeys
   ├── ISOLATED World (content)   → Bridges chrome.storage.local & popup commands via postMessage
   ├── Service Worker (background)→ Initializes defaults & updates tab action badge
@@ -60,7 +60,7 @@ www.twitch.tv/<channel>
 # Type-check with TypeScript (strict mode)
 npm run typecheck
 
-# Run Vitest unit tests (stall-watchdog, hedged retry, node health, latency, routes, compressor, anti-spoiler compat)
+# Run Vitest unit tests (stall-watchdog, hedged retry, node health, latency, routes, compressor)
 npm test
 
 # Production MV3 bundle -> dist/
