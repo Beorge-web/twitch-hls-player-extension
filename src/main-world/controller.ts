@@ -5,6 +5,7 @@ import {
   clampSettings,
   createEmptyTelemetry,
   DEFAULT_SETTINGS,
+  mergeIncomingSettings,
   type CompressorSettings,
   type ContentToMainMessage,
   type ExtensionSettings,
@@ -27,6 +28,8 @@ export class MainWorldController {
   private readonly engine: HlsPlayerEngine;
 
   private settings: ExtensionSettings = { ...DEFAULT_SETTINGS };
+  private hasReceivedInitialSettings = false;
+  private hasLocalAudioOverride = false;
   private hasCustomizedCompressor = false;
   private currentRoute: TwitchRoute = { kind: "other", channel: null };
   private lastEmittedTelemetry: PlayerTelemetry = createEmptyTelemetry();
@@ -50,6 +53,7 @@ export class MainWorldController {
         void this.engine.seekRelativeDvr(deltaSec);
       },
       onVolumeChange: (volume, muted) => {
+        this.hasLocalAudioOverride = true;
         this.engine.setAudio(volume, muted);
         this.applyLocalSettingsPatch({ volume, muted });
       },
@@ -175,16 +179,26 @@ export class MainWorldController {
       }
 
       if (msg.type === "SETTINGS") {
-        this.onSettingsReceived(msg.payload);
+        this.onSettingsReceived(msg.payload, msg.initial === true);
       } else if (msg.type === "COMMAND") {
         this.onCommandReceived(msg.command);
       }
     });
   }
 
-  private onSettingsReceived(raw: ExtensionSettings): void {
+  private onSettingsReceived(raw: ExtensionSettings, isInitial: boolean): void {
     const prevEnabled = this.settings.enabled;
-    this.settings = clampSettings(raw);
+    const preserveLocalAudio =
+      this.hasLocalAudioOverride || this.hasReceivedInitialSettings || !isInitial;
+    if (isInitial) {
+      this.hasReceivedInitialSettings = true;
+    }
+
+    this.settings = mergeIncomingSettings(
+      this.settings,
+      raw,
+      preserveLocalAudio
+    );
     this.engine.updateSettings(this.settings);
     this.ui.updateSettings(this.settings);
 

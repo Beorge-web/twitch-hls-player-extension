@@ -188,7 +188,11 @@ function renderTelemetry(t: PlayerTelemetry | null): void {
 }
 
 async function savePatch(patch: Partial<ExtensionSettings>): Promise<void> {
-  currentSettings = clampSettings({ ...currentSettings, ...patch });
+  const stored = await chrome.storage.local.get(STORAGE_KEY);
+  const latest = clampSettings(
+    (stored?.[STORAGE_KEY] as Partial<ExtensionSettings>) ?? currentSettings
+  );
+  currentSettings = clampSettings({ ...latest, ...patch });
   renderSettings(currentSettings);
   await chrome.storage.local.set({ [STORAGE_KEY]: currentSettings });
 }

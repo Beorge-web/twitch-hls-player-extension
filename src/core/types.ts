@@ -175,6 +175,27 @@ export function clampSettings(partial: Partial<ExtensionSettings>): ExtensionSet
   };
 }
 
+/**
+ * Merges incoming storage settings into a tab's active settings.
+ * When `preserveLocalAudio` is true (live broadcasts from other tabs or popup),
+ * the tab keeps its own independent `volume` and `muted` state.
+ */
+export function mergeIncomingSettings(
+  current: ExtensionSettings,
+  incoming: Partial<ExtensionSettings>,
+  preserveLocalAudio: boolean
+): ExtensionSettings {
+  const next = clampSettings(incoming);
+  if (!preserveLocalAudio) {
+    return next;
+  }
+  return {
+    ...next,
+    volume: current.volume,
+    muted: current.muted,
+  };
+}
+
 function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
   return Math.min(max, Math.max(min, value));
@@ -198,7 +219,13 @@ export type MainToContentMessage =
   | { source: typeof BRIDGE_SOURCE; direction: "main->content"; type: "SAVE_SETTINGS"; payload: Partial<ExtensionSettings> };
 
 export type ContentToMainMessage =
-  | { source: typeof BRIDGE_SOURCE; direction: "content->main"; type: "SETTINGS"; payload: ExtensionSettings }
+  | {
+      source: typeof BRIDGE_SOURCE;
+      direction: "content->main";
+      type: "SETTINGS";
+      payload: ExtensionSettings;
+      initial?: boolean;
+    }
   | { source: typeof BRIDGE_SOURCE; direction: "content->main"; type: "COMMAND"; command: BridgeCommand };
 
 export type BridgeCommand =

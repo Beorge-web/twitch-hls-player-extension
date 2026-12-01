@@ -34,6 +34,7 @@ async function loadAndSendSettings(): Promise<void> {
     direction: "content->main",
     type: "SETTINGS",
     payload: currentSettings,
+    initial: true,
   });
 }
 
@@ -85,6 +86,7 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
     direction: "content->main",
     type: "SETTINGS",
     payload: currentSettings,
+    initial: false,
   });
 });
 
