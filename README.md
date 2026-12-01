@@ -20,6 +20,32 @@ This extension solves mid-stream segment stalls while keeping latency tight:
 - **Popup Telemetry & Drop Log:** Two-tab extension popup with live telemetry (**Overview**) and a timestamped **Drop / Rescue Log** tab showing watchdog triggers, hedged wins, edge-node switches, and stalls.
 - **Zero Duplicate Traffic:** Pauses and hides Twitch's native `<video>` via its React `mediaPlayerInstance` without removing Twitch's React DOM tree, preventing background duplicate segment downloads while keeping VODs, Clips, offline pages, and non-channel routes untouched.
 
+## Why It Works: Completed HLS vs. Twitch Prefetch (Benchmark)
+
+Even when the popup **Drop Log** shows `0` rescued stalls, playback is often dramatically more stable than Twitch's native player. A **two-layer** mechanism explains why:
+
+1. **Layer 1 — Completed 2s `#EXTINF` Segments vs. `#EXT-X-TWITCH-PREFETCH` (primary win):**
+   Twitch's native Amazon IVS player fetches in-progress `#EXT-X-TWITCH-PREFETCH` chunks while the broadcaster's segment is still being encoded and trickled out. Each prefetch request stays open for `3.4s – 4.0s` with long pauses between chunks, leaving the connection highly exposed to CDN/TCP jitter and triggering aggressive ABR downgrades (`720p` / `160p`) or 10–20s hangs.
+   This extension's `hls.js` engine fetches **already-completed 2-second `#EXTINF` segments** from CDN edge cache in short, full-bandwidth bursts (`~107 ms` median) while still holding live latency at **`2.9s – 4.5s`** and locking **`1080p60 (Source)`**.
+2. **Layer 2 — `ResilientHlsLoader` + `NodeHealthTracker` (safety net):**
+   Whenever a completed segment or CDN edge *does* stall mid-transfer (`> 900 ms` without incoming bytes), the byte-level stall watchdog fires a parallel `cache: "no-store"` hedged retry and automatically switches off degraded edge nodes before the buffer drains.
+
+### 3-Minute Paired Benchmark (Same Live 1080p60 Stream, Same Edge Node `eun11`)
+
+Measured simultaneously over **180 seconds** against the same `1080p60 (Source)` media playlist on edge node `eun11` (`171` playlist polls, `p50 = 91 ms`, `p95 = 124 ms`; ~1.8 MB per 2s `.ts` segment):
+
+| Metric | Completed 2s `#EXTINF` Segments (`hls.js`) | `#EXT-X-TWITCH-PREFETCH` Chunks (Native IVS) | Difference |
+| --- | --- | --- | --- |
+| Segments measured (OK / Errors) | `89` (`89` / `0`) | `78` (`78` / `0`) | — |
+| Average segment size | `1,760 KB` | `1,882 KB` | ~1× |
+| **TTFB (p50 / p95)** | **`79 ms` / `98 ms`** | **`1,527 ms` / `2,013 ms`** | **~19× / ~21× faster** |
+| **Total download (p50 / p95 / p99 / max)** | **`107 ms` / `352 ms` / `859 ms` / `1,003 ms`** | **`3,441 ms` / `3,915 ms` / `3,967 ms` / `4,014 ms`** | **~32× faster (p50)** |
+| **Max inter-byte gap (p50 / p95 / max)** | **`3 ms` / `28 ms` / `153 ms`** | **`181 ms` / `312 ms` / `356 ms`** | **~60× tighter (p50)** |
+| Transfers taking `> 1.0 s` | `1 / 89` (`1.1%`) | `78 / 78` (`100%`) | — |
+| Transfers taking `> 2.5 s` | `0 / 89` (`0%`) | `77 / 78` (`98.7%`) | — |
+
+In a companion **75-second simultaneous 3-way browser A/B/C run** on the same live 1080p60 stream, Twitch's native IVS player auto-downgraded to **`1280×720`**, whereas both plain `hls.js` (`3.5s – 4.5s` latency) and **Twitch Resilient HLS Player** (tightly locked at **`~2.9s`** latency via `LatencyGuard`) sustained **`1920×1080 (Source)`** with **`0` stalls** and `~102–117 ms` median segment downloads.
+
 ## How It Works
 
 ```text
