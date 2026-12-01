@@ -19,21 +19,50 @@ interface GuardedVideoRecord {
 }
 
 const STYLE_ELEMENT_ID = "thp-native-guard-styles";
+const NATIVE_HIDDEN_ATTR = "data-thp-native-hidden";
+const OVERLAY_PASSTHROUGH_ATTR = "data-thp-overlay-passthrough";
+const EXTENSION_LAYER_ATTR = "data-thp-extension-layer";
+
+const EXTENSION_NODE_SELECTOR =
+  '.extensions-video-overlay-size-container, .extensions-dock__layout, .extensions-notifications, [class*="extensions-video-overlay"], [class*="extensions-dock"], iframe.extension-view__iframe, iframe[src*="ext-twitch.tv"]';
+
+/**
+ * Returns true if `el` is (or contains) Twitch's live Extensions overlay/dock subtree
+ * (e.g. Path of Exile Armory Extension, Hearthstone Deck Tracker, Video Component widgets).
+ */
+export function isTwitchExtensionElement(el: Element): boolean {
+  return Boolean(
+    el.matches(EXTENSION_NODE_SELECTOR) ||
+      el.matches(".video-size.passthrough-events") ||
+      el.querySelector(EXTENSION_NODE_SELECTOR)
+  );
+}
 
 function ensureGuardStyles(): void {
   if (document.getElementById(STYLE_ELEMENT_ID)) return;
   const style = document.createElement("style");
   style.id = STYLE_ELEMENT_ID;
   style.textContent = `
-    video.thp-native-hidden {
+    video[${NATIVE_HIDDEN_ATTR}="true"] {
       display: none !important;
       visibility: hidden !important;
       opacity: 0 !important;
       pointer-events: none !important;
     }
-    .thp-native-overlay-hidden {
+    [${NATIVE_HIDDEN_ATTR}="true"]:not(video) {
       opacity: 0 !important;
+      visibility: hidden !important;
       pointer-events: none !important;
+    }
+    [${OVERLAY_PASSTHROUGH_ATTR}="true"] {
+      pointer-events: none !important;
+    }
+    [${EXTENSION_LAYER_ATTR}="true"] {
+      z-index: 20 !important;
+      pointer-events: none !important;
+    }
+    [${EXTENSION_LAYER_ATTR}="true"] .extensions-dock__layout {
+      z-index: 2 !important;
     }
   `;
   (document.head || document.documentElement).appendChild(style);
@@ -162,13 +191,18 @@ export class NativePlayerGuard {
   private container: HTMLElement | null = null;
   private guardedVideos = new Map<HTMLVideoElement, GuardedVideoRecord>();
   private hiddenOverlays = new Set<HTMLElement>();
+  private passthroughOverlays = new Set<HTMLElement>();
+  private extensionLayers = new Set<HTMLElement>();
   private observer: MutationObserver | null = null;
+  private resizeObserver: ResizeObserver | null = null;
   private enforceTimer: ReturnType<typeof setInterval> | null = null;
+  private hasSyncedExtensionSize = false;
 
   public engage(container: HTMLElement): void {
     ensureGuardStyles();
     this.container = container;
     this.active = true;
+    this.hasSyncedExtensionSize = false;
 
     this.suppressAllNativeElements();
 
@@ -182,6 +216,18 @@ export class NativePlayerGuard {
     });
     this.observer.observe(container, { childList: true, subtree: true });
 
+    if (this.resizeObserver) {
+      this.resizeObserver.disconnect();
+    }
+    if (typeof ResizeObserver !== "undefined") {
+      this.resizeObserver = new ResizeObserver(() => {
+        if (this.active) {
+          this.syncTwitchExtensionsLayout(true);
+        }
+      });
+      this.resizeObserver.observe(container);
+    }
+
     if (this.enforceTimer === null) {
       this.enforceTimer = setInterval(() => {
         if (this.active) {
@@ -193,10 +239,15 @@ export class NativePlayerGuard {
 
   public disengage(resumeNative = false): void {
     this.active = false;
+    this.hasSyncedExtensionSize = false;
 
     if (this.observer) {
       this.observer.disconnect();
       this.observer = null;
+    }
+    if (this.resizeObserver) {
+      this.resizeObserver.disconnect();
+      this.resizeObserver = null;
     }
     if (this.enforceTimer !== null) {
       clearInterval(this.enforceTimer);
@@ -207,7 +258,7 @@ export class NativePlayerGuard {
       video.removeEventListener("play", rec.onPlayAttempt);
       video.removeEventListener("playing", rec.onPlayAttempt);
       video.removeEventListener("loadeddata", rec.onPlayAttempt);
-      video.classList.remove("thp-native-hidden");
+      video.removeAttribute(NATIVE_HIDDEN_ATTR);
 
       try {
         if (rec.originalPlayDescriptor) {
@@ -238,9 +289,17 @@ export class NativePlayerGuard {
     this.guardedVideos.clear();
 
     for (const overlay of this.hiddenOverlays) {
-      overlay.classList.remove("thp-native-overlay-hidden");
+      overlay.removeAttribute(NATIVE_HIDDEN_ATTR);
     }
     this.hiddenOverlays.clear();
+    for (const overlay of this.passthroughOverlays) {
+      overlay.removeAttribute(OVERLAY_PASSTHROUGH_ATTR);
+    }
+    this.passthroughOverlays.clear();
+    for (const layer of this.extensionLayers) {
+      layer.removeAttribute(EXTENSION_LAYER_ATTR);
+    }
+    this.extensionLayers.clear();
     this.container = null;
   }
 
@@ -423,16 +482,114 @@ export class NativePlayerGuard {
     }
 
     if (this.container) {
-      const overlays = this.container.querySelectorAll<HTMLElement>(
-        ".video-player__overlay, .player-overlay-background, [data-a-target='player-overlay-click-handler']"
+      // Keep `.video-player__overlay` itself visible so Twitch Extensions inside it remain
+      // visible and interactive, while hiding only Twitch's native player controls/click layers.
+      // Using `data-thp-*` attributes ensures React className re-renders never wipe our rules.
+      const overlayRoots = this.container.querySelectorAll<HTMLElement>(".video-player__overlay");
+      for (const overlayRoot of overlayRoots) {
+        if (overlayRoot.closest(`[${OUR_ROOT_ATTR}]`)) continue;
+        overlayRoot.removeAttribute(NATIVE_HIDDEN_ATTR);
+        if (overlayRoot.getAttribute(OVERLAY_PASSTHROUGH_ATTR) !== "true") {
+          overlayRoot.setAttribute(OVERLAY_PASSTHROUGH_ATTR, "true");
+          this.passthroughOverlays.add(overlayRoot);
+        }
+
+        for (const child of Array.from(overlayRoot.children)) {
+          if (!(child instanceof HTMLElement)) continue;
+          if (child.closest(`[${OUR_ROOT_ATTR}]`)) continue;
+
+          if (isTwitchExtensionElement(child)) {
+            if (child.hasAttribute(NATIVE_HIDDEN_ATTR)) {
+              child.removeAttribute(NATIVE_HIDDEN_ATTR);
+              this.hiddenOverlays.delete(child);
+            }
+            // Lift the single `.video-size.passthrough-events` wrapper as one stacking context
+            // (`z-index: 20`) so Twitch's internal dock-above-iframe order stays intact!
+            const videoSizeLayer = child.matches(".video-size.passthrough-events")
+              ? child
+              : child.querySelector<HTMLElement>(".video-size.passthrough-events");
+            const layerTargets = videoSizeLayer
+              ? [videoSizeLayer]
+              : Array.from(
+                  child.querySelectorAll<HTMLElement>(
+                    ".extensions-video-overlay-size-container, .extensions-dock__layout, .extensions-notifications"
+                  )
+                );
+            for (const layer of layerTargets) {
+              if (layer.getAttribute(EXTENSION_LAYER_ATTR) !== "true") {
+                layer.setAttribute(EXTENSION_LAYER_ATTR, "true");
+                this.extensionLayers.add(layer);
+              }
+            }
+          } else if (child.getAttribute(NATIVE_HIDDEN_ATTR) !== "true") {
+            child.setAttribute(NATIVE_HIDDEN_ATTR, "true");
+            this.hiddenOverlays.add(child);
+          }
+        }
+      }
+
+      // Also hide any native overlay backgrounds or click handlers outside `.video-player__overlay`
+      const strayNativeOverlays = this.container.querySelectorAll<HTMLElement>(
+        ".player-overlay-background, [data-a-target='player-overlay-click-handler']"
       );
-      for (const el of overlays) {
-        if (el.closest(`[${OUR_ROOT_ATTR}]`)) continue;
-        if (!this.hiddenOverlays.has(el)) {
-          el.classList.add("thp-native-overlay-hidden");
+      for (const el of strayNativeOverlays) {
+        if (el.closest(`[${OUR_ROOT_ATTR}]`) || isTwitchExtensionElement(el)) continue;
+        if (el.getAttribute(NATIVE_HIDDEN_ATTR) !== "true") {
+          el.setAttribute(NATIVE_HIDDEN_ATTR, "true");
           this.hiddenOverlays.add(el);
         }
       }
+
+      this.syncTwitchExtensionsLayout(false);
+    }
+  }
+
+  /**
+   * Triggers Twitch's Extension host `handleResize()` so `.extensions-video-overlay-size-container`
+   * receives the real player dimensions even though the native `<video>` is paused/hidden.
+   */
+  private syncTwitchExtensionsLayout(force: boolean): void {
+    if (!this.container) return;
+    const extEl = this.container.querySelector<HTMLElement>(
+      ".extensions-video-overlay-size-container, .video-size.passthrough-events"
+    );
+    if (!extEl) return;
+
+    const needsInitialSync =
+      !this.hasSyncedExtensionSize ||
+      extEl.style.width === "0px" ||
+      extEl.style.height === "0px";
+    if (!force && !needsInitialSync) return;
+
+    const fiberKey = Object.keys(extEl).find(
+      (k) =>
+        (k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$")) &&
+        k !== "__reactFiber$twitchHlsPlayer"
+    );
+    if (!fiberKey) return;
+
+    let fiber = (extEl as unknown as Record<string, unknown>)[fiberKey] as
+      | Record<string, unknown>
+      | null
+      | undefined;
+
+    for (let steps = 0; fiber && steps < 25; steps += 1) {
+      const sn = fiber.stateNode as Record<string, unknown> | null | undefined;
+      if (
+        sn &&
+        typeof sn === "object" &&
+        typeof sn.handleResize === "function" &&
+        typeof sn.getPlayerDimensions === "function"
+      ) {
+        try {
+          (sn.handleResize as () => void).call(sn);
+          this.hasSyncedExtensionSize = true;
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      fiber = (fiber.return as Record<string, unknown> | null) ?? null;
     }
   }
 
@@ -474,7 +631,7 @@ export class NativePlayerGuard {
       });
     }
 
-    video.classList.add("thp-native-hidden");
+    video.setAttribute(NATIVE_HIDDEN_ATTR, "true");
     this.pauseNativeVideo(video);
   }
 

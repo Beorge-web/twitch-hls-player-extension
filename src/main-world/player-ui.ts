@@ -57,25 +57,31 @@ function ensureUiStyles(): void {
       inset: 0;
       width: 100%;
       height: 100%;
-      z-index: 9999;
-      background: #000;
+      z-index: auto;
+      background: transparent;
+      pointer-events: none;
       overflow: hidden;
       user-select: none;
       font-family: Inter, Roobert, "Helvetica Neue", Helvetica, Arial, sans-serif;
       color: #efeff1;
     }
     .thp-video {
+      position: absolute;
+      inset: 0;
       display: block;
       width: 100%;
       height: 100%;
       object-fit: contain;
       background: #000;
+      z-index: 1;
+      pointer-events: none;
     }
     .thp-click-layer {
       position: absolute;
       inset: 0;
       z-index: 2;
       cursor: pointer;
+      pointer-events: auto;
     }
     .thp-root.thp-idle .thp-click-layer {
       cursor: none;
@@ -115,7 +121,8 @@ function ensureUiStyles(): void {
       left: 0;
       right: 0;
       bottom: 0;
-      z-index: 4;
+      z-index: 50;
+      pointer-events: auto;
       padding: 28px 12px 8px;
       background: linear-gradient(to top, rgba(0, 0, 0, 0.92) 0%, rgba(0, 0, 0, 0.55) 65%, transparent 100%);
       display: flex;
@@ -415,7 +422,8 @@ function ensureUiStyles(): void {
       position: absolute;
       bottom: 66px;
       right: 12px;
-      z-index: 6;
+      z-index: 60;
+      pointer-events: auto;
       width: 282px;
       padding: 12px;
       border-radius: 8px;
@@ -525,7 +533,8 @@ function ensureUiStyles(): void {
       position: absolute;
       bottom: 66px;
       right: 170px;
-      z-index: 6;
+      z-index: 60;
+      pointer-events: auto;
       min-width: 174px;
       padding: 6px;
       border-radius: 6px;
@@ -563,7 +572,7 @@ function ensureUiStyles(): void {
       top: 14px;
       left: 50%;
       transform: translateX(-50%);
-      z-index: 5;
+      z-index: 55;
       padding: 6px 12px;
       border-radius: 6px;
       background: rgba(24, 24, 27, 0.88);
@@ -660,6 +669,8 @@ export class PlayerUi {
   private activeQualityIndex = -1;
   private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
   private fsHandler: (() => void) | null = null;
+  private containerActivityHandler: (() => void) | null = null;
+  private containerLeaveHandler: (() => void) | null = null;
 
   constructor(actions: PlayerUiActions) {
     this.actions = actions;
@@ -1095,13 +1106,16 @@ export class PlayerUi {
         }
       }, 2600);
     };
-    root.addEventListener("mousemove", bumpActivity);
-    root.addEventListener("mouseenter", bumpActivity);
-    root.addEventListener("mouseleave", () => {
+    const onLeave = () => {
       if (!hasOpenPopover() && !this.isDraggingSeek && this.video && !this.video.paused) {
         root.classList.add("thp-idle");
       }
-    });
+    };
+    this.containerActivityHandler = bumpActivity;
+    this.containerLeaveHandler = onLeave;
+    container.addEventListener("mousemove", bumpActivity);
+    container.addEventListener("mouseenter", bumpActivity);
+    container.addEventListener("mouseleave", onLeave);
 
     // Video & PiP state sync
     video.addEventListener("play", () => {
@@ -1269,6 +1283,17 @@ export class PlayerUi {
       document.removeEventListener("fullscreenchange", this.fsHandler);
       this.fsHandler = null;
     }
+    if (this.container) {
+      if (this.containerActivityHandler) {
+        this.container.removeEventListener("mousemove", this.containerActivityHandler);
+        this.container.removeEventListener("mouseenter", this.containerActivityHandler);
+      }
+      if (this.containerLeaveHandler) {
+        this.container.removeEventListener("mouseleave", this.containerLeaveHandler);
+      }
+    }
+    this.containerActivityHandler = null;
+    this.containerLeaveHandler = null;
     if (this.root) {
       this.root.remove();
       this.root = null;
