@@ -924,6 +924,7 @@ export class HlsPlayerEngine {
     const onPlaying = () => {
       this.hasStartedPlaying = true;
       this.userPaused = false;
+      this.hadErrorWhileHidden = false;
       if (!this.isSwitchingNode) {
         this.updateTelemetry({ status: "playing", lastError: null });
       }
@@ -974,7 +975,7 @@ export class HlsPlayerEngine {
           this.hiddenSinceMs = Date.now();
         }
         this.clearPostWakeTimer();
-      } else {
+      } else if (this.hiddenSinceMs !== null || this.isFrozen || this.hadErrorWhileHidden) {
         this.handleWakeUp(false);
       }
     };
@@ -994,22 +995,14 @@ export class HlsPlayerEngine {
       }
     };
 
-    const onPageShow = () => {
-      if (document.visibilityState === "visible") {
-        this.handleWakeUp(false);
-      }
-    };
-
     document.addEventListener("visibilitychange", onVisibilityChange);
     document.addEventListener("freeze", onFreeze);
     document.addEventListener("resume", onResume);
-    window.addEventListener("pageshow", onPageShow);
 
     this.lifecycleListeners = [
       () => document.removeEventListener("visibilitychange", onVisibilityChange),
       () => document.removeEventListener("freeze", onFreeze),
       () => document.removeEventListener("resume", onResume),
-      () => window.removeEventListener("pageshow", onPageShow),
     ];
   }
 
@@ -1038,16 +1031,6 @@ export class HlsPlayerEngine {
       nowMs: Date.now(),
       lastWakeAtMs: this.lastWakeAtMs,
     });
-  }
-
-  private getTotalDecodedVideoFrames(): number | null {
-    if (!this.video || typeof this.video.getVideoPlaybackQuality !== "function") {
-      return null;
-    }
-    const q = this.video.getVideoPlaybackQuality();
-    return typeof q?.totalVideoFrames === "number" && Number.isFinite(q.totalVideoFrames)
-      ? q.totalVideoFrames
-      : null;
   }
 
   private handleWakeUp(fromFreezeEvent: boolean): void {
@@ -1094,27 +1077,21 @@ export class HlsPlayerEngine {
     if (action.type === "restart-load-and-play") {
       this.hls?.startLoad(-1);
       this.snapToLive();
-      this.schedulePostWakeCheck(true);
+      this.schedulePostWakeCheck();
       return;
     }
 
     if (action.type === "snap-and-play") {
       this.snapToLive();
-      this.schedulePostWakeCheck(false);
-      return;
-    }
-
-    if (action.type === "verify-playback") {
-      this.schedulePostWakeCheck(false);
+      this.schedulePostWakeCheck();
     }
   }
 
-  private schedulePostWakeCheck(alreadyAttemptedSoftRecovery: boolean): void {
+  private schedulePostWakeCheck(): void {
     this.clearPostWakeTimer();
     if (!this.video) return;
 
     const timeBeforeSec = this.video.currentTime;
-    const framesBefore = this.getTotalDecodedVideoFrames();
 
     this.postWakeTimer = setTimeout(() => {
       this.postWakeTimer = null;
@@ -1131,31 +1108,19 @@ export class HlsPlayerEngine {
         status: this.telemetry.status,
         timeBeforeSec,
         timeAfterSec: this.video.currentTime,
-        framesBefore,
-        framesAfter: this.getTotalDecodedVideoFrames(),
-        alreadyAttemptedSoftRecovery,
       });
 
       if (action.type === "none") return;
 
-      if (action.type === "snap-and-play") {
-        this.snapToLive();
-        this.schedulePostWakeCheck(true);
-        return;
-      }
-
-      if (action.type === "recover-media") {
-        this.hls.recoverMediaError();
-        this.hls.startLoad(-1);
-        this.snapToLive();
-        this.schedulePostWakeCheck(true);
+      if (action.type === "play") {
+        this.playVideoWithFallback();
         return;
       }
 
       if (action.type === "reload-stream") {
         void this.switchNode(action.reason);
       }
-    }, 2500);
+    }, 5000);
   }
 
   private startLoops(): void {

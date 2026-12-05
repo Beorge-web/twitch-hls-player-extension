@@ -120,6 +120,22 @@ describe("evaluateWakeRecovery", () => {
     status: "playing" as const,
   };
 
+  it("never interrupts or reloads an actively playing stream on tab return or window drag", () => {
+    // Brief tab switch or window drag
+    expect(evaluateWakeRecovery(base)).toEqual({ type: "none" });
+
+    // Even after a long 2-minute background tab, if still playing, do NOT seek or reload!
+    expect(
+      evaluateWakeRecovery({
+        ...base,
+        hiddenDurationMs: 120_000,
+        bufferSec: 0.15,
+        readyState: 2,
+        effectiveLatencySec: 8.5,
+      })
+    ).toEqual({ type: "none" });
+  });
+
   it("never resumes when user explicitly paused before hiding tab", () => {
     expect(
       evaluateWakeRecovery({
@@ -133,7 +149,7 @@ describe("evaluateWakeRecovery", () => {
     ).toEqual({ type: "none" });
   });
 
-  it("restarts load and plays after tab freeze when buffer is empty (black screen repro)", () => {
+  it("restarts load and plays after tab freeze when Chrome paused video and buffer is empty", () => {
     expect(
       evaluateWakeRecovery({
         ...base,
@@ -146,7 +162,7 @@ describe("evaluateWakeRecovery", () => {
     ).toEqual({ type: "restart-load-and-play" });
   });
 
-  it("snaps to live and plays after tab freeze when buffer is present but Chrome paused video", () => {
+  it("snaps to live and plays after tab freeze when Chrome paused video with buffer present", () => {
     expect(
       evaluateWakeRecovery({
         ...base,
@@ -159,7 +175,20 @@ describe("evaluateWakeRecovery", () => {
     ).toEqual({ type: "snap-and-play" });
   });
 
-  it("reloads stream cleanly if a fatal error occurred while tab was hidden", () => {
+  it("simply calls play when browser paused video briefly without freeze or large drift", () => {
+    expect(
+      evaluateWakeRecovery({
+        ...base,
+        videoPaused: true,
+        wasFrozen: false,
+        readyState: 4,
+        bufferSec: 3.0,
+        effectiveLatencySec: 3.5,
+      })
+    ).toEqual({ type: "play" });
+  });
+
+  it("reloads stream cleanly ONLY if a fatal error occurred while tab was hidden", () => {
     expect(
       evaluateWakeRecovery({
         ...base,
@@ -168,7 +197,7 @@ describe("evaluateWakeRecovery", () => {
     ).toEqual({ type: "reload-stream", reason: "visibility-recovery" });
   });
 
-  it("snaps and plays when opened in a background tab and stuck in loading", () => {
+  it("starts playback when opened in a background tab and stuck in loading", () => {
     expect(
       evaluateWakeRecovery({
         ...base,
@@ -178,10 +207,6 @@ describe("evaluateWakeRecovery", () => {
         status: "loading",
       })
     ).toEqual({ type: "snap-and-play" });
-  });
-
-  it("still schedules verify-playback when a short tab switch appears healthy", () => {
-    expect(evaluateWakeRecovery(base)).toEqual({ type: "verify-playback" });
   });
 });
 
@@ -196,41 +221,40 @@ describe("evaluatePostWakeCheck", () => {
     bufferSec: 3.2,
     status: "playing" as const,
     timeBeforeSec: 50,
-    timeAfterSec: 52.5,
-    framesBefore: 100,
-    framesAfter: 250,
-    alreadyAttemptedSoftRecovery: false,
+    timeAfterSec: 55.0,
   };
 
-  it("does nothing when playback and decoded video frames are advancing smoothly", () => {
+  it("does nothing when playback is advancing or buffer is healthy", () => {
     expect(evaluatePostWakeCheck(base)).toEqual({ type: "none" });
-  });
 
-  it("recovers media when time advances or stalls with 0 new decoded frames (frozen/black screen)", () => {
+    // Even if readyState momentarily dipped to 2 while buffering, do NOT reload!
     expect(
       evaluatePostWakeCheck({
         ...base,
-        framesBefore: 100,
-        framesAfter: 100,
+        readyState: 2,
+        bufferSec: 0.2,
+        timeAfterSec: 50.0,
       })
-    ).toEqual({ type: "recover-media" });
+    ).toEqual({ type: "none" });
   });
 
-  it("escalates to full reload when soft recovery was already attempted or buffer is empty", () => {
+  it("only reloads when completely dead (no time progress, readyState < 2, empty buffer)", () => {
     expect(
       evaluatePostWakeCheck({
         ...base,
-        timeAfterSec: 50,
+        readyState: 1,
         bufferSec: 0,
+        timeAfterSec: 50.0,
       })
     ).toEqual({ type: "reload-stream", reason: "visibility-recovery" });
+  });
 
+  it("calls play without reloading if video is still browser-paused", () => {
     expect(
       evaluatePostWakeCheck({
         ...base,
         videoPaused: true,
-        alreadyAttemptedSoftRecovery: true,
       })
-    ).toEqual({ type: "reload-stream", reason: "visibility-recovery" });
+    ).toEqual({ type: "play" });
   });
 });

@@ -5,13 +5,11 @@ export type WakeRecoveryAction =
   | { type: "play" }
   | { type: "snap-and-play" }
   | { type: "restart-load-and-play" }
-  | { type: "reload-stream"; reason: "visibility-recovery" }
-  | { type: "verify-playback" };
+  | { type: "reload-stream"; reason: "visibility-recovery" };
 
 export type PostWakeAction =
   | { type: "none" }
-  | { type: "snap-and-play" }
-  | { type: "recover-media" }
+  | { type: "play" }
   | { type: "reload-stream"; reason: "visibility-recovery" };
 
 export interface WakeEvaluationInput {
@@ -39,9 +37,6 @@ export interface PostWakeCheckInput {
   status: EngineStatus;
   timeBeforeSec: number;
   timeAfterSec: number;
-  framesBefore: number | null;
-  framesAfter: number | null;
-  alreadyAttemptedSoftRecovery: boolean;
 }
 
 export interface PauseClassificationInput {
@@ -55,9 +50,6 @@ export interface PauseClassificationInput {
 /** Duration after waking from hidden/frozen state during which throttled-timer
  *  watchdog/timeout bursts should not penalize edge node health. */
 export const WAKE_DEGRADATION_GRACE_MS = 3000;
-
-/** Hidden duration threshold above which live playlist/MSE state is treated as potentially stale. */
-export const LONG_HIDDEN_THRESHOLD_MS = 45_000;
 
 /**
  * Determines whether a `<video>` `pause` event was initiated by the user
@@ -100,6 +92,9 @@ export function shouldSuppressDegradation(params: {
 /**
  * Decides the immediate recovery action when a Twitch tab transitions from
  * hidden/frozen back to visible/active.
+ *
+ * Strictly non-intrusive: NEVER seeks, interrupts, or reloads a stream that
+ * is already playing (`!videoPaused && status === "playing"`).
  */
 export function evaluateWakeRecovery(input: WakeEvaluationInput): WakeRecoveryAction {
   if (input.userPaused) {
@@ -114,32 +109,38 @@ export function evaluateWakeRecovery(input: WakeEvaluationInput): WakeRecoveryAc
     return input.videoPaused ? { type: "play" } : { type: "none" };
   }
 
-  const isStaleSleep =
-    input.wasFrozen || input.hiddenDurationMs >= LONG_HIDDEN_THRESHOLD_MS;
-  const bufferEmpty = input.readyState < 3 || input.bufferSec < 0.25;
+  // If the stream is actively playing, never interrupt it (no seeks, no reloads),
+  // even after returning from a long background tab or a window drag visibility flicker.
+  if (!input.videoPaused && input.status === "playing") {
+    return { type: "none" };
+  }
 
-  if (isStaleSleep) {
-    if (bufferEmpty) {
+  // Browser paused the video (e.g., Tab Freeze / sleep or background-tab autoplay deferral).
+  if (input.videoPaused) {
+    if (input.wasFrozen && input.readyState < 2 && input.bufferSec < 0.1) {
       return { type: "restart-load-and-play" };
     }
-    return { type: "snap-and-play" };
+    const driftedFar =
+      input.effectiveLatencySec !== null &&
+      Number.isFinite(input.effectiveLatencySec) &&
+      input.effectiveLatencySec > input.hardSeekThresholdSec;
+    if (input.wasFrozen || driftedFar || input.readyState < 2) {
+      return { type: "snap-and-play" };
+    }
+    return { type: "play" };
   }
 
-  const driftedFar =
-    input.effectiveLatencySec !== null &&
-    Number.isFinite(input.effectiveLatencySec) &&
-    input.effectiveLatencySec > input.hardSeekThresholdSec;
-
-  if (input.videoPaused || bufferEmpty || driftedFar || input.status === "loading") {
-    return { type: "snap-and-play" };
+  // Background-opened tab still stuck in initial loading with zero data.
+  if (input.status === "loading" && input.readyState === 0) {
+    return { type: "play" };
   }
 
-  return { type: "verify-playback" };
+  return { type: "none" };
 }
 
 /**
- * Evaluates playback ~2.5s after waking to catch silent frozen frames,
- * black screens (0 decoded frames), or stalled MSE buffers that didn't throw a fatal error.
+ * Conservative fallback check run ~5s ONLY after waking a browser-paused/frozen video.
+ * Never touches a stream whose playhead is advancing or that already has buffered data.
  */
 export function evaluatePostWakeCheck(input: PostWakeCheckInput): PostWakeAction {
   if (input.userPaused || input.dvrActive || !input.visible || input.isSwitching) {
@@ -150,26 +151,18 @@ export function evaluatePostWakeCheck(input: PostWakeCheckInput): PostWakeAction
     return { type: "reload-stream", reason: "visibility-recovery" };
   }
 
-  const timeDelta = input.timeAfterSec - input.timeBeforeSec;
-  const timeFrozen = !Number.isFinite(timeDelta) || timeDelta < 0.35;
-  const framesFrozen =
-    input.framesBefore !== null &&
-    input.framesAfter !== null &&
-    input.framesBefore >= 0 &&
-    input.framesAfter >= 0 &&
-    input.framesAfter <= input.framesBefore;
-
   if (input.videoPaused) {
-    return input.alreadyAttemptedSoftRecovery
-      ? { type: "reload-stream", reason: "visibility-recovery" }
-      : { type: "snap-and-play" };
+    return { type: "play" };
   }
 
-  if (input.readyState < 3 || timeFrozen || framesFrozen) {
-    if (input.alreadyAttemptedSoftRecovery || input.bufferSec < 0.1) {
-      return { type: "reload-stream", reason: "visibility-recovery" };
-    }
-    return { type: "recover-media" };
+  const timeDelta = input.timeAfterSec - input.timeBeforeSec;
+  const completelyStuck =
+    (!Number.isFinite(timeDelta) || timeDelta < 0.05) &&
+    input.readyState < 2 &&
+    input.bufferSec < 0.05;
+
+  if (completelyStuck) {
+    return { type: "reload-stream", reason: "visibility-recovery" };
   }
 
   return { type: "none" };
