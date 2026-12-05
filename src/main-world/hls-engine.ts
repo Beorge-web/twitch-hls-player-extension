@@ -7,6 +7,12 @@ import {
 import { NodeHealthTracker } from "../core/node-health";
 import { createResilientLoaderClass } from "../core/resilient-hls-loader";
 import {
+  evaluatePostWakeCheck,
+  evaluateWakeRecovery,
+  isUserInitiatedPause,
+  shouldSuppressDegradation,
+} from "../core/visibility-recovery";
+import {
   createEmptyTelemetry,
   type ExtensionSettings,
   type PlayerTelemetry,
@@ -54,7 +60,14 @@ export class HlsPlayerEngine {
 
   private isSwitchingNode = false;
   private isSwitchingDvr = false;
+  private isStopping = false;
   private hasStartedPlaying = false;
+  private userPaused = false;
+  private isFrozen = false;
+  private hiddenSinceMs: number | null = null;
+  private lastWakeAtMs = 0;
+  private hadErrorWhileHidden = false;
+  private postWakeTimer: ReturnType<typeof setTimeout> | null = null;
   private lastMediaRecoveryAt = 0;
   private activeQualityOverride: number | null = null;
   private nextLogId = 1;
@@ -65,6 +78,7 @@ export class HlsPlayerEngine {
   private pendingDvrStartSec: number | null = null;
 
   private videoListeners: Array<() => void> = [];
+  private lifecycleListeners: Array<() => void> = [];
 
   constructor(
     interceptor: TwitchInterceptor,
@@ -184,7 +198,13 @@ export class HlsPlayerEngine {
 
     this.channel = channel.toLowerCase();
     this.video = video;
+    this.isStopping = false;
     this.hasStartedPlaying = false;
+    this.userPaused = false;
+    this.isFrozen = false;
+    this.hiddenSinceMs = typeof document !== "undefined" && document.hidden ? Date.now() : null;
+    this.lastWakeAtMs = 0;
+    this.hadErrorWhileHidden = false;
     this.activeQualityOverride = null;
     this.dvrInfo = null;
     this.dvrPlaylistCache = null;
@@ -214,6 +234,7 @@ export class HlsPlayerEngine {
     });
 
     this.bindVideoEvents(video);
+    this.bindLifecycleEvents();
 
     const usherResult = await this.usherClient.fetchMasterPlaylist(this.channel, {
       avoidNodes: this.nodeHealth.getBlacklistedNodes(),
@@ -412,15 +433,18 @@ export class HlsPlayerEngine {
   }
 
   public stop(): void {
+    this.isStopping = true;
     if (this.sessionAbort) {
       this.sessionAbort.abort();
       this.sessionAbort = null;
     }
 
+    this.clearPostWakeTimer();
     this.stopLoops();
     this.stopHlsOnly();
     this.compressor.detach();
     this.unbindVideoEvents();
+    this.unbindLifecycleEvents();
 
     if (this.video) {
       detachAntiSpoilerFiber(this.video);
@@ -437,7 +461,13 @@ export class HlsPlayerEngine {
     this.prefetchedManifest.clear();
     this.isSwitchingNode = false;
     this.isSwitchingDvr = false;
+    this.isStopping = false;
     this.hasStartedPlaying = false;
+    this.userPaused = false;
+    this.isFrozen = false;
+    this.hiddenSinceMs = null;
+    this.lastWakeAtMs = 0;
+    this.hadErrorWhileHidden = false;
     this.channel = null;
     this.dvrInfo = null;
     this.dvrPlaylistCache = null;
@@ -454,21 +484,26 @@ export class HlsPlayerEngine {
     }
 
     this.isSwitchingNode = true;
+    const isVisibilityRecovery = reason === "visibility-recovery";
     const prevNode = this.nodeHealth.getCurrentNode();
-    this.nodeHealth.markNodeAvoided(prevNode);
+    if (!isVisibilityRecovery) {
+      this.nodeHealth.markNodeAvoided(prevNode);
+    }
 
     this.updateTelemetry({
-      status: "switching-node",
+      status: isVisibilityRecovery ? "loading" : "switching-node",
       lastError: null,
     });
 
     try {
-      const avoid = this.nodeHealth.getBlacklistedNodes();
+      const avoid = isVisibilityRecovery ? [] : this.nodeHealth.getBlacklistedNodes();
       const result = await this.usherClient.fetchMasterPlaylist(this.channel, {
         avoidNodes: avoid,
         forceFreshToken:
-          reason === "fatal-network-error" || reason === "reset-player",
-        maxNodeProbes: 4,
+          reason === "fatal-network-error" ||
+          reason === "reset-player" ||
+          isVisibilityRecovery,
+        maxNodeProbes: isVisibilityRecovery ? 1 : 4,
         waitForInterceptedMs: 0,
         signal: abort.signal,
       });
@@ -485,6 +520,10 @@ export class HlsPlayerEngine {
 
       if (result.kind !== "live") {
         const isFatal = reason === "fatal-network-error";
+        if (typeof document !== "undefined" && (document.hidden || this.isFrozen)) {
+          this.hadErrorWhileHidden = true;
+          return false;
+        }
         this.updateTelemetry({
           status: !isFatal && this.hls ? "playing" : "error",
           lastError: result.reason,
@@ -499,19 +538,27 @@ export class HlsPlayerEngine {
         this.nodeHealth.setCurrentNode(result.node);
       }
 
-      this.telemetry.nodeSwitches += 1;
-      const reasonRu =
-        reason === "node-degraded"
-          ? "деградация"
-          : reason === "node-failure" || reason === "fatal-network-error"
-            ? "ошибка сети"
-            : reason === "reset-player"
-              ? "сброс плеера"
-              : "вручную";
-      this.pushLog(
-        "node-switch",
-        `Нода: ${prevNode ?? "?"} → ${result.node ?? "?"} (${reasonRu})`
-      );
+      this.hadErrorWhileHidden = false;
+      if (isVisibilityRecovery) {
+        this.pushLog(
+          "info",
+          `Восстановление потока после фона (${result.node ?? "edge"})`
+        );
+      } else {
+        this.telemetry.nodeSwitches += 1;
+        const reasonRu =
+          reason === "node-degraded"
+            ? "деградация"
+            : reason === "node-failure" || reason === "fatal-network-error"
+              ? "ошибка сети"
+              : reason === "reset-player"
+                ? "сброс плеера"
+                : "вручную";
+        this.pushLog(
+          "node-switch",
+          `Нода: ${prevNode ?? "?"} → ${result.node ?? "?"} (${reasonRu})`
+        );
+      }
       this.mountHlsInstance(result.masterUrl, result.manifestText, result.node);
       this.emitTelemetry();
       return true;
@@ -558,6 +605,7 @@ export class HlsPlayerEngine {
   }
 
   public snapToLive(): void {
+    this.userPaused = false;
     if (this.dvrActive) {
       void this.returnToLive();
       return;
@@ -569,21 +617,35 @@ export class HlsPlayerEngine {
       this.video.playbackRate = 1.0;
     }
     if (this.video.paused) {
-      this.video.play().catch(() => {});
+      this.playVideoWithFallback();
     }
   }
 
   public togglePlayPause(): void {
     if (!this.video) return;
     if (this.video.paused) {
+      this.userPaused = false;
       if (this.dvrActive) {
-        this.video.play().catch(() => {});
+        this.playVideoWithFallback();
       } else {
         this.snapToLive();
       }
     } else {
+      this.userPaused = true;
       this.video.pause();
     }
+  }
+
+  private playVideoWithFallback(): void {
+    const video = this.video;
+    if (!video) return;
+    video.play().catch(() => {
+      // If autoplay with sound is blocked by Chrome policy, start muted gracefully
+      if (this.video === video && !video.muted) {
+        video.muted = true;
+        video.play().catch(() => {});
+      }
+    });
   }
 
   private mountHlsInstance(
@@ -602,8 +664,14 @@ export class HlsPlayerEngine {
 
     let hlsRef: Hls | null = null;
     const ResilientLoaderClass = createResilientLoaderClass({
-      getSegmentStallTimeoutMs: () => this.settings.stallTimeoutMs,
-      getPlaylistTimeoutMs: () => this.settings.playlistTimeoutMs,
+      getSegmentStallTimeoutMs: () =>
+        this.isTabBackgrounded()
+          ? Math.max(this.settings.stallTimeoutMs, 3000)
+          : this.settings.stallTimeoutMs,
+      getPlaylistTimeoutMs: () =>
+        this.isTabBackgrounded()
+          ? Math.max(this.settings.playlistTimeoutMs, 2500)
+          : this.settings.playlistTimeoutMs,
       maxHedgedAttempts: 3,
       segmentHardTimeoutMs: 5000,
       playlistHardTimeoutMs: 3500,
@@ -618,6 +686,7 @@ export class HlsPlayerEngine {
       },
       onStallTrigger: (event) => {
         if (!hlsRef || this.hls !== hlsRef) return;
+        if (this.isDegradationSuppressed()) return;
         this.telemetry.stallTriggers += 1;
         const what = event.kind === "playlist" ? "плейлист" : "сегмент";
         const sizeInfo =
@@ -645,19 +714,22 @@ export class HlsPlayerEngine {
             "hedge-win",
             `Спасён ${what} (Hedge #${event.winnerAttempt}, ${Math.round(event.durationMs)}мс)`
           );
-          // Only penalize node health when a hedged retry actually BEAT a stalled primary
-          // (avoids false node switches from harmless proxy RTT jitter where primary still won).
-          const reason =
-            event.kind === "playlist" ? "playlist-stall" : "segment-stall";
-          const shouldSwitch = this.nodeHealth.recordDegradation(reason);
-          if (shouldSwitch && this.settings.autoSwitchNode && !this.isSwitchingNode) {
-            void this.switchNode("node-degraded");
+          if (!this.isDegradationSuppressed()) {
+            // Only penalize node health when a hedged retry actually BEAT a stalled primary
+            // (avoids false node switches from harmless proxy RTT jitter or background throttling).
+            const reason =
+              event.kind === "playlist" ? "playlist-stall" : "segment-stall";
+            const shouldSwitch = this.nodeHealth.recordDegradation(reason);
+            if (shouldSwitch && this.settings.autoSwitchNode && !this.isSwitchingNode) {
+              void this.switchNode("node-degraded");
+            }
           }
         }
       },
       onLoadFailure: (event) => {
         if (!hlsRef || this.hls !== hlsRef) return;
         if (event.code === 404) return;
+        if (this.isDegradationSuppressed()) return;
         const what = event.kind === "playlist" ? "плейлист" : "сегмент";
         const detail = event.timedOut
           ? "таймаут"
@@ -728,14 +800,8 @@ export class HlsPlayerEngine {
       this.telemetry.qualities = qualities;
       this.applyPreferredQuality(hls);
 
-      if (this.video) {
-        this.video.play().catch(() => {
-          // If autoplay with sound is blocked by Chrome policy, start muted gracefully
-          if (this.video && !this.video.muted) {
-            this.video.muted = true;
-            this.video.play().catch(() => {});
-          }
-        });
+      if (this.video && !this.userPaused) {
+        this.playVideoWithFallback();
       }
       this.emitTelemetry();
     });
@@ -752,11 +818,22 @@ export class HlsPlayerEngine {
     hls.on(Events.ERROR, (_event, data: ErrorData) => {
       if (this.hls !== hls || !data.fatal) return;
 
+      // Never tear down the player while the tab is backgrounded/sleeping:
+      // defer clean recovery until the user returns to the tab.
+      if (typeof document !== "undefined" && (document.hidden || this.isFrozen)) {
+        this.hadErrorWhileHidden = true;
+        return;
+      }
+
       if (data.type === ErrorTypes.MEDIA_ERROR) {
         const now = Date.now();
         if (now - this.lastMediaRecoveryAt > 3000) {
           this.lastMediaRecoveryAt = now;
           hls.recoverMediaError();
+          return;
+        }
+        if (!this.isSwitchingNode) {
+          void this.switchNode("visibility-recovery");
           return;
         }
       }
@@ -823,8 +900,30 @@ export class HlsPlayerEngine {
   private bindVideoEvents(video: HTMLVideoElement): void {
     this.unbindVideoEvents();
 
+    const onPlay = () => {
+      this.userPaused = false;
+    };
+
+    const onPause = () => {
+      const userOriginated = isUserInitiatedPause({
+        visibilityState:
+          typeof document !== "undefined" ? document.visibilityState : "visible",
+        isFrozen: this.isFrozen,
+        inPictureInPicture:
+          typeof document !== "undefined" &&
+          document.pictureInPictureElement === video,
+        internalTransition:
+          this.isStopping || this.isSwitchingNode || this.isSwitchingDvr,
+        hasStartedPlaying: this.hasStartedPlaying,
+      });
+      if (userOriginated) {
+        this.userPaused = true;
+      }
+    };
+
     const onPlaying = () => {
       this.hasStartedPlaying = true;
+      this.userPaused = false;
       if (!this.isSwitchingNode) {
         this.updateTelemetry({ status: "playing", lastError: null });
       }
@@ -836,7 +935,8 @@ export class HlsPlayerEngine {
         !this.isSwitchingNode &&
         !video.paused &&
         !video.seeking &&
-        video.readyState < 3
+        video.readyState < 3 &&
+        !this.isDegradationSuppressed()
       ) {
         this.telemetry.realStalls += 1;
         const buf = this.computeForwardBufferSec();
@@ -844,10 +944,14 @@ export class HlsPlayerEngine {
       }
     };
 
+    video.addEventListener("play", onPlay);
+    video.addEventListener("pause", onPause);
     video.addEventListener("playing", onPlaying);
     video.addEventListener("waiting", onWaiting);
 
     this.videoListeners = [
+      () => video.removeEventListener("play", onPlay),
+      () => video.removeEventListener("pause", onPause),
       () => video.removeEventListener("playing", onPlaying),
       () => video.removeEventListener("waiting", onWaiting),
     ];
@@ -858,6 +962,200 @@ export class HlsPlayerEngine {
       off();
     }
     this.videoListeners = [];
+  }
+
+  private bindLifecycleEvents(): void {
+    this.unbindLifecycleEvents();
+    if (typeof document === "undefined" || typeof window === "undefined") return;
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        if (this.hiddenSinceMs === null) {
+          this.hiddenSinceMs = Date.now();
+        }
+        this.clearPostWakeTimer();
+      } else {
+        this.handleWakeUp(false);
+      }
+    };
+
+    const onFreeze = () => {
+      this.isFrozen = true;
+      if (this.hiddenSinceMs === null) {
+        this.hiddenSinceMs = Date.now();
+      }
+      this.clearPostWakeTimer();
+    };
+
+    const onResume = () => {
+      this.isFrozen = false;
+      if (document.visibilityState === "visible") {
+        this.handleWakeUp(true);
+      }
+    };
+
+    const onPageShow = () => {
+      if (document.visibilityState === "visible") {
+        this.handleWakeUp(false);
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    document.addEventListener("freeze", onFreeze);
+    document.addEventListener("resume", onResume);
+    window.addEventListener("pageshow", onPageShow);
+
+    this.lifecycleListeners = [
+      () => document.removeEventListener("visibilitychange", onVisibilityChange),
+      () => document.removeEventListener("freeze", onFreeze),
+      () => document.removeEventListener("resume", onResume),
+      () => window.removeEventListener("pageshow", onPageShow),
+    ];
+  }
+
+  private unbindLifecycleEvents(): void {
+    for (const off of this.lifecycleListeners) {
+      off();
+    }
+    this.lifecycleListeners = [];
+  }
+
+  private clearPostWakeTimer(): void {
+    if (this.postWakeTimer !== null) {
+      clearTimeout(this.postWakeTimer);
+      this.postWakeTimer = null;
+    }
+  }
+
+  private isTabBackgrounded(): boolean {
+    return (typeof document !== "undefined" && document.hidden) || this.isFrozen;
+  }
+
+  private isDegradationSuppressed(): boolean {
+    return shouldSuppressDegradation({
+      isHidden: typeof document !== "undefined" && document.hidden,
+      isFrozen: this.isFrozen,
+      nowMs: Date.now(),
+      lastWakeAtMs: this.lastWakeAtMs,
+    });
+  }
+
+  private getTotalDecodedVideoFrames(): number | null {
+    if (!this.video || typeof this.video.getVideoPlaybackQuality !== "function") {
+      return null;
+    }
+    const q = this.video.getVideoPlaybackQuality();
+    return typeof q?.totalVideoFrames === "number" && Number.isFinite(q.totalVideoFrames)
+      ? q.totalVideoFrames
+      : null;
+  }
+
+  private handleWakeUp(fromFreezeEvent: boolean): void {
+    if (!this.video || !this.channel || !this.sessionAbort) return;
+
+    const now = Date.now();
+    const hiddenDurationMs =
+      this.hiddenSinceMs !== null ? Math.max(0, now - this.hiddenSinceMs) : 0;
+    const wasFrozen = fromFreezeEvent || this.isFrozen;
+
+    this.hiddenSinceMs = null;
+    this.isFrozen = false;
+    this.lastWakeAtMs = now;
+    this.clearPostWakeTimer();
+    this.compressor.resumeIfNeeded();
+
+    const action = evaluateWakeRecovery({
+      userPaused: this.userPaused,
+      dvrActive: this.dvrActive,
+      videoPaused: this.video.paused,
+      readyState: this.video.readyState,
+      bufferSec: this.computeForwardBufferSec(),
+      effectiveLatencySec: this.computeBroadcasterLatencySec(),
+      hardSeekThresholdSec: this.latencyConfig.hardSeekThresholdSec,
+      hiddenDurationMs,
+      wasFrozen,
+      hadErrorWhileHidden: this.hadErrorWhileHidden,
+      status: this.telemetry.status,
+    });
+
+    if (action.type === "none") return;
+
+    if (action.type === "reload-stream") {
+      this.hadErrorWhileHidden = false;
+      void this.switchNode(action.reason);
+      return;
+    }
+
+    if (action.type === "play") {
+      this.playVideoWithFallback();
+      return;
+    }
+
+    if (action.type === "restart-load-and-play") {
+      this.hls?.startLoad(-1);
+      this.snapToLive();
+      this.schedulePostWakeCheck(true);
+      return;
+    }
+
+    if (action.type === "snap-and-play") {
+      this.snapToLive();
+      this.schedulePostWakeCheck(false);
+      return;
+    }
+
+    if (action.type === "verify-playback") {
+      this.schedulePostWakeCheck(false);
+    }
+  }
+
+  private schedulePostWakeCheck(alreadyAttemptedSoftRecovery: boolean): void {
+    this.clearPostWakeTimer();
+    if (!this.video) return;
+
+    const timeBeforeSec = this.video.currentTime;
+    const framesBefore = this.getTotalDecodedVideoFrames();
+
+    this.postWakeTimer = setTimeout(() => {
+      this.postWakeTimer = null;
+      if (!this.video || !this.hls || !this.sessionAbort) return;
+
+      const action = evaluatePostWakeCheck({
+        userPaused: this.userPaused,
+        dvrActive: this.dvrActive,
+        visible: typeof document === "undefined" || document.visibilityState === "visible",
+        isSwitching: this.isSwitchingNode || this.isSwitchingDvr,
+        videoPaused: this.video.paused,
+        readyState: this.video.readyState,
+        bufferSec: this.computeForwardBufferSec(),
+        status: this.telemetry.status,
+        timeBeforeSec,
+        timeAfterSec: this.video.currentTime,
+        framesBefore,
+        framesAfter: this.getTotalDecodedVideoFrames(),
+        alreadyAttemptedSoftRecovery,
+      });
+
+      if (action.type === "none") return;
+
+      if (action.type === "snap-and-play") {
+        this.snapToLive();
+        this.schedulePostWakeCheck(true);
+        return;
+      }
+
+      if (action.type === "recover-media") {
+        this.hls.recoverMediaError();
+        this.hls.startLoad(-1);
+        this.snapToLive();
+        this.schedulePostWakeCheck(true);
+        return;
+      }
+
+      if (action.type === "reload-stream") {
+        void this.switchNode(action.reason);
+      }
+    }, 2500);
   }
 
   private startLoops(): void {
@@ -885,6 +1183,22 @@ export class HlsPlayerEngine {
 
   private tickLatencyGuard(): void {
     if (!this.video || !this.hls || this.dvrActive) return;
+    if (typeof document !== "undefined" && (document.hidden || this.isFrozen)) {
+      return;
+    }
+
+    // Safety net: if Chrome paused our `<video>` during backgrounding/sleep without
+    // firing `resume`, automatically resume live playback once visible.
+    if (
+      this.video.paused &&
+      !this.userPaused &&
+      !this.isSwitchingNode &&
+      !this.isSwitchingDvr &&
+      this.hasStartedPlaying
+    ) {
+      this.snapToLive();
+      return;
+    }
 
     const effectiveLatency = this.computeBroadcasterLatencySec();
     const bufferSec = this.computeForwardBufferSec();

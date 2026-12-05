@@ -38,7 +38,9 @@ export class MainWorldController {
   private mountAttemptId = 0;
   private containerWaitObserver: MutationObserver | null = null;
   private containerWaitTimer: ReturnType<typeof setTimeout> | null = null;
+  private containerWaitExhausted = false;
   private routePollTimer: ReturnType<typeof setInterval> | null = null;
+  private onVisibilityChange: (() => void) | null = null;
 
   constructor(interceptor: TwitchInterceptor) {
     this.interceptor = interceptor;
@@ -287,6 +289,20 @@ export class MainWorldController {
     };
 
     window.addEventListener("popstate", notify);
+    this.onVisibilityChange = () => {
+      if (document.visibilityState !== "visible") return;
+      this.containerWaitExhausted = false;
+      if (
+        this.currentRoute.kind === "live-channel" &&
+        this.currentRoute.channel &&
+        this.settings.enabled &&
+        (!this.engine.getVideo()?.isConnected || !this.ui.getContainer()?.isConnected)
+      ) {
+        this.onRouteEvaluated(true);
+      }
+    };
+    document.addEventListener("visibilitychange", this.onVisibilityChange);
+
     this.routePollTimer = setInterval(() => {
       if (window.location.pathname !== this.lastPathname) {
         this.onRouteEvaluated(false);
@@ -298,6 +314,8 @@ export class MainWorldController {
         this.currentRoute.channel &&
         this.settings.enabled &&
         this.activeChannel === this.currentRoute.channel &&
+        !this.containerWaitObserver &&
+        !this.containerWaitExhausted &&
         (!this.engine.getVideo()?.isConnected || !this.ui.getContainer()?.isConnected)
       ) {
         this.onRouteEvaluated(true);
@@ -326,6 +344,10 @@ export class MainWorldController {
 
     if (!routeChanged && !forceReconcile) {
       return;
+    }
+
+    if (routeChanged) {
+      this.containerWaitExhausted = false;
     }
 
     this.cancelContainerWait();
@@ -416,8 +438,10 @@ export class MainWorldController {
       });
     }
 
-    // Stop observing after 15s if page never mounts a player (e.g. banned/404 channel)
+    // Stop observing after 15s if page never mounts a player (e.g. banned/404 channel);
+    // visibilitychange -> visible will retry if this happened while the tab was hidden.
     this.containerWaitTimer = setTimeout(() => {
+      this.containerWaitExhausted = true;
       this.cancelContainerWait();
     }, 15_000);
   }
@@ -505,6 +529,10 @@ export class MainWorldController {
     if (this.routePollTimer !== null) {
       clearInterval(this.routePollTimer);
       this.routePollTimer = null;
+    }
+    if (this.onVisibilityChange) {
+      document.removeEventListener("visibilitychange", this.onVisibilityChange);
+      this.onVisibilityChange = null;
     }
     this.cancelContainerWait();
     this.teardownActiveSession(false);

@@ -236,10 +236,11 @@ export class ResilientHlsLoader implements Loader<LoaderContext> {
     const defaultHardTimeout = isPlaylist
       ? (this.runtime.playlistHardTimeoutMs ?? 3500)
       : (this.runtime.segmentHardTimeoutMs ?? 5000);
+    const minHardForStall = stallTimeoutMs * 2 + 1000;
     const hardTimeoutMs =
       typeof policyMaxLoad === "number" && Number.isFinite(policyMaxLoad) && policyMaxLoad > 0
-        ? Math.min(defaultHardTimeout, Math.max(stallTimeoutMs * 2 + 500, policyMaxLoad))
-        : defaultHardTimeout;
+        ? Math.max(minHardForStall, Math.min(defaultHardTimeout, Math.max(stallTimeoutMs * 2 + 500, policyMaxLoad)))
+        : Math.max(minHardForStall, defaultHardTimeout);
 
     let launchedCount = 0;
     let stallTriggersForLoad = 0;
