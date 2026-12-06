@@ -1,5 +1,9 @@
 import { describe, it, expect } from "vitest";
-import { computeLatencyConfig, evaluateLatencyGuard } from "../src/core/latency";
+import {
+  computeLatencyConfig,
+  evaluateLatencyGuard,
+  resolveControllableLatencySec,
+} from "../src/core/latency";
 
 describe("computeLatencyConfig", () => {
   it("clamps target latency into 2.0-5.0s and maintains safe segment cushion", () => {
@@ -110,5 +114,45 @@ describe("evaluateLatencyGuard", () => {
       config,
     });
     expect(action).toEqual({ type: "none" });
+  });
+});
+
+describe("resolveControllableLatencySec", () => {
+  const config = computeLatencyConfig(3.5);
+
+  it("keeps true broadcaster latency on normal streams with synced clocks", () => {
+    expect(resolveControllableLatencySec(3.2, 5.4)).toBe(3.2);
+  });
+
+  it("filters out 75s broadcaster stream delay so LatencyGuard stays at 1.0x and never loops seek-live", () => {
+    const controllable = resolveControllableLatencySec(78.09, 5.63);
+    expect(controllable).toBe(3.43);
+
+    const action = evaluateLatencyGuard({
+      effectiveLatencySec: controllable,
+      bufferSec: 3.8,
+      currentTime: 48.46,
+      liveSyncPosition: 50.0,
+      paused: false,
+      currentPlaybackRate: 1.06,
+      config,
+    });
+    expect(action).toEqual({ type: "set-rate", rate: 1.0 });
+  });
+
+  it("compensates for slow local PC clocks where raw broadcaster latency reads near 0s or falls back to null", () => {
+    expect(resolveControllableLatencySec(0.3, 5.5)).toBe(3.3);
+    expect(resolveControllableLatencySec(null, 5.6)).toBe(3.4);
+    expect(
+      evaluateLatencyGuard({
+        effectiveLatencySec: resolveControllableLatencySec(null, 5.6),
+        bufferSec: 3.8,
+        currentTime: 50,
+        liveSyncPosition: 51,
+        paused: false,
+        currentPlaybackRate: 1.0,
+        config,
+      })
+    ).toEqual({ type: "none" });
   });
 });

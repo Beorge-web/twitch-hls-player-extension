@@ -365,26 +365,16 @@ export class NativePlayerGuard {
       'button[aria-label*="Клип" i]',
     ];
     for (const sel of selectors) {
-      const btn = document.querySelector<HTMLButtonElement>(sel);
-      if (btn && !btn.disabled) {
+      const candidates = Array.from(document.querySelectorAll<HTMLButtonElement>(sel));
+      const btn = candidates.find(
+        (b) => !b.disabled && !b.closest(`[${OUR_ROOT_ATTR}]`)
+      );
+      if (btn) {
         btn.click();
         return true;
       }
     }
-    // Dispatch Twitch's native Alt+X shortcut to document as fallback
-    try {
-      const evt = new KeyboardEvent("keydown", {
-        key: "x",
-        code: "KeyX",
-        altKey: true,
-        bubbles: true,
-        cancelable: true,
-      });
-      document.dispatchEvent(evt);
-      return true;
-    } catch {
-      return false;
-    }
+    return false;
   }
 
   private findTheatreModeFiberController(): {

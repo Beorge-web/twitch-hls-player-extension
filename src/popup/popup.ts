@@ -1,4 +1,5 @@
 import "./popup.css";
+import { resolveControllableLatencySec } from "../core/latency";
 import {
   clampCompressorSettings,
   clampSettings,
@@ -177,7 +178,10 @@ function renderTelemetry(t: PlayerTelemetry | null): void {
 
   els.switchNodeBtn.disabled = !t.active;
   els.mNode.textContent = t.node ?? "—";
-  const lat = t.broadcasterLatencySec ?? t.liveEdgeLatencySec;
+  const lat = resolveControllableLatencySec(
+    t.broadcasterLatencySec,
+    t.liveEdgeLatencySec
+  );
   els.mLatency.textContent = lat !== null ? `${lat.toFixed(1)}с` : "—";
   els.mBuffer.textContent = t.active ? `${t.bufferSec.toFixed(1)}с` : "—";
   els.mQuality.textContent = t.active ? t.qualityLabel.replace(" (Source)", "") : "—";

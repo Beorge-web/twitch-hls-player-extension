@@ -19,6 +19,7 @@ query PlaybackAccessToken($login: String!, $isLive: Boolean!, $vodID: ID!, $isVo
 const LIVE_DVR_ARCHIVE_QUERY = `
 query LiveDvrArchive($login: String!) {
   user(login: $login) {
+    id
     stream {
       id
       createdAt
@@ -27,6 +28,20 @@ query LiveDvrArchive($login: String!) {
         lengthSeconds
         status
       }
+    }
+  }
+}
+`;
+
+const CREATE_CLIP_MUTATION = `
+mutation CreateClip($input: CreateClipInput!) {
+  createClip(input: $input) {
+    clip {
+      slug
+      url
+    }
+    error {
+      code
     }
   }
 }
@@ -42,12 +57,20 @@ query VodPlaybackAccessToken($id: ID!) {
 `;
 
 export interface LiveDvrInfo {
+  broadcasterId: string | null;
   streamId: string | null;
   createdAtMs: number | null;
   vodId: string | null;
   lengthSeconds: number;
   available: boolean;
 }
+
+export type CreateClipResult =
+  | { kind: "ok"; slug: string; url: string; editUrl: string }
+  | { kind: "aborted" }
+  | { kind: "unauthenticated" }
+  | { kind: "disabled"; reason: string }
+  | { kind: "error"; reason: string };
 
 export interface VodDvrPlaylistResult {
   masterUrl: string;
@@ -204,6 +227,7 @@ export class UsherClient {
     const json = await this.postGql<{
       data?: {
         user?: {
+          id?: string;
           stream?: {
             id?: string;
             createdAt?: string;
@@ -224,7 +248,8 @@ export class UsherClient {
       signal
     );
 
-    const stream = json?.data?.user?.stream;
+    const user = json?.data?.user;
+    const stream = user?.stream;
     if (!stream) return null;
 
     const createdAtMs = stream.createdAt ? Date.parse(stream.createdAt) : NaN;
@@ -239,12 +264,109 @@ export class UsherClient {
           : 0;
 
     return {
+      broadcasterId: user?.id ? String(user.id) : null,
       streamId: stream.id ?? null,
       createdAtMs: validCreatedAt,
       vodId,
       lengthSeconds,
       available: Boolean(vodId),
     };
+  }
+
+  /**
+   * Creates a live Twitch clip at `offsetSeconds` using the user's in-memory session headers.
+   * Returns `unauthenticated` if no OAuth token has been observed on the page.
+   */
+  public async createClip(params: {
+    broadcasterId: string;
+    broadcastId: string;
+    offsetSeconds: number;
+    signal?: AbortSignal;
+  }): Promise<CreateClipResult> {
+    if (params.signal?.aborted) {
+      return { kind: "aborted" };
+    }
+
+    const auth = this.interceptor.getAuthHeaders();
+    if (!auth.authorization) {
+      return { kind: "unauthenticated" };
+    }
+
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "Client-ID": auth.clientId || PUBLIC_TWITCH_WEB_CLIENT_ID,
+      Authorization: auth.authorization,
+    };
+    if (auth.clientIntegrity) headers["Client-Integrity"] = auth.clientIntegrity;
+    if (auth.deviceId) headers["X-Device-Id"] = auth.deviceId;
+    if (auth.clientSessionId) headers["Client-Session-Id"] = auth.clientSessionId;
+
+    const json = await this.sendGqlOnce<{
+      data?: {
+        createClip?: {
+          clip?: { slug?: string; url?: string } | null;
+          error?: { code?: string } | null;
+        } | null;
+      };
+      errors?: Array<{ message?: string }>;
+    }>(
+      {
+        operationName: "CreateClip",
+        query: CREATE_CLIP_MUTATION,
+        variables: {
+          input: {
+            broadcasterID: params.broadcasterId,
+            broadcastID: params.broadcastId,
+            offsetSeconds: Math.max(0, Math.floor(params.offsetSeconds)),
+          },
+        },
+      },
+      headers,
+      "include",
+      params.signal
+    );
+
+    if (params.signal?.aborted) {
+      return { kind: "aborted" };
+    }
+
+    if (!json) {
+      return { kind: "error", reason: "Не удалось связаться с Twitch GQL" };
+    }
+
+    const res = json.data?.createClip;
+    if (res?.clip?.slug) {
+      const slug = String(res.clip.slug);
+      const url = res.clip.url ? String(res.clip.url) : `https://clips.twitch.tv/${slug}`;
+      return {
+        kind: "ok",
+        slug,
+        url,
+        editUrl: `https://clips.twitch.tv/${encodeURIComponent(slug)}/edit`,
+      };
+    }
+
+    const errCode = String(res?.error?.code || "").toUpperCase();
+    const errMsg =
+      json.errors?.[0]?.message ||
+      (errCode ? `Twitch: ${errCode}` : "Не удалось создать клип");
+
+    if (
+      errCode.includes("UNAUTH") ||
+      /unauth|login|logged/i.test(errMsg)
+    ) {
+      return { kind: "unauthenticated" };
+    }
+    if (
+      errCode.includes("DISABLED") ||
+      errCode.includes("FORBIDDEN") ||
+      errCode.includes("RESTRICTED") ||
+      /disabled|forbidden|not allowed|permission/i.test(errMsg)
+    ) {
+      return { kind: "disabled", reason: errMsg };
+    }
+
+    return { kind: "error", reason: errMsg };
   }
 
   /**

@@ -35,6 +35,8 @@ export class MainWorldController {
   private lastEmittedTelemetry: PlayerTelemetry = createEmptyTelemetry();
   private lastPathname = "";
   private activeChannel: string | null = null;
+  private isCreatingClip = false;
+  private sessionGen = 0;
   private mountAttemptId = 0;
   private containerWaitObserver: MutationObserver | null = null;
   private containerWaitTimer: ReturnType<typeof setTimeout> | null = null;
@@ -98,8 +100,7 @@ export class MainWorldController {
         });
       },
       onClip: () => {
-        const ok = this.nativeGuard.triggerNativeClip();
-        if (!ok) this.ui.showToast("Клипы недоступны на этом канале");
+        void this.handleClipRequest();
       },
       onSelectQuality: (index, preference) => {
         this.engine.setQuality(index, preference);
@@ -141,7 +142,90 @@ export class MainWorldController {
         // Restore native player gracefully if HLS bootstrap fails completely
         this.teardownActiveSession(true);
       },
+      onBeforeStreamSwitch: () => {
+        this.ui.captureFreezeFrame();
+      },
+      onPlaybackFrameReady: () => {
+        this.ui.clearFreezeFrame();
+      },
     });
+  }
+
+  private async handleClipRequest(): Promise<void> {
+    if (this.isCreatingClip) return;
+    const gen = this.sessionGen;
+    this.isCreatingClip = true;
+    this.ui.setClipBusy(true);
+    this.ui.showToast("Создаём клип...");
+
+    // Open target tab synchronously inside the click user-gesture when logged in
+    // so Chrome's popup blocker does not block opening the Clip Editor after await.
+    let preWin: Window | null = null;
+    if (this.engine.hasCapturedAuth()) {
+      try {
+        preWin = window.open("", "_blank");
+      } catch {
+        preWin = null;
+      }
+    }
+
+    try {
+      const res = await this.engine.createClip();
+      if (res.kind === "aborted" || this.sessionGen !== gen) {
+        if (preWin && !preWin.closed) {
+          preWin.close();
+        }
+        return;
+      }
+
+      if (res.kind === "ok") {
+        if (preWin && !preWin.closed) {
+          preWin.opener = null;
+          preWin.location.replace(res.editUrl);
+          this.ui.showToast("Клип создан! Открыт редактор");
+          return;
+        }
+        const win = window.open(res.editUrl, "_blank", "noopener,noreferrer");
+        if (win) {
+          this.ui.showToast("Клип создан! Открыт редактор");
+        } else {
+          try {
+            await navigator.clipboard.writeText(res.editUrl);
+            this.ui.showToast("Клип создан (ссылка скопирована)");
+          } catch {
+            this.ui.showToast("Клип создан (разрешите всплывающие окна)");
+          }
+        }
+        return;
+      }
+
+      if (preWin && !preWin.closed) {
+        preWin.close();
+      }
+
+      if (res.kind === "unauthenticated") {
+        this.ui.showToast("Войдите в Twitch, чтобы создавать клипы");
+        return;
+      }
+
+      if (res.kind === "disabled") {
+        this.ui.showToast("Клипы отключены на этом канале");
+        return;
+      }
+
+      if (this.nativeGuard.triggerNativeClip()) return;
+      this.ui.showToast(res.reason || "Не удалось создать клип");
+    } catch {
+      if (preWin && !preWin.closed) {
+        preWin.close();
+      }
+      if (this.sessionGen === gen) {
+        this.ui.showToast("Не удалось создать клип");
+      }
+    } finally {
+      this.isCreatingClip = false;
+      this.ui.setClipBusy(false);
+    }
   }
 
   public start(): void {
@@ -459,6 +543,7 @@ export class MainWorldController {
   }
 
   private teardownActiveSession(resumeNative: boolean): void {
+    this.sessionGen += 1;
     this.engine.stop();
     this.ui.unmount();
     this.nativeGuard.disengage(resumeNative);

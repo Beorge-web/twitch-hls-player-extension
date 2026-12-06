@@ -117,6 +117,45 @@ export function evaluateLatencyGuard(input: LatencyGuardInput): LatencyAction {
   return { type: "none" };
 }
 
+/**
+ * Computes the player-controllable latency (seconds behind the playlist live edge),
+ * filtering out uncontrollable broadcaster stream delay (e.g. a streamer's 60-75s
+ * OBS/Twitch delay) and local PC clock skew.
+ *
+ * On a normal Twitch stream with synced clocks, `liveEdgeLatencySec` sits ~1.5-3.0s
+ * ahead of `broadcasterLatencySec` (due to hls.js liveEdge extrapolation + 2s segment).
+ * If `broadcasterLatencySec` diverges outside `[edge - 3.8, edge + 1.0]`, the raw
+ * `Date.now() - EXT-X-PROGRAM-DATE-TIME` figure includes stream delay or clock skew,
+ * so we normalize against `liveEdgeLatencySec`.
+ */
+export function resolveControllableLatencySec(
+  broadcasterLatencySec: number | null,
+  liveEdgeLatencySec: number | null
+): number | null {
+  const hasBcast =
+    typeof broadcasterLatencySec === "number" && Number.isFinite(broadcasterLatencySec);
+  const hasEdge =
+    typeof liveEdgeLatencySec === "number" && Number.isFinite(liveEdgeLatencySec);
+
+  if (!hasEdge) {
+    return hasBcast ? round2(Math.max(0, broadcasterLatencySec)) : null;
+  }
+
+  const edgeNormalized = round2(Math.max(0, liveEdgeLatencySec - 2.2));
+  if (!hasBcast) {
+    return edgeNormalized;
+  }
+
+  if (
+    broadcasterLatencySec > liveEdgeLatencySec + 1.0 ||
+    broadcasterLatencySec < liveEdgeLatencySec - 3.8
+  ) {
+    return edgeNormalized;
+  }
+
+  return round2(Math.max(0, broadcasterLatencySec));
+}
+
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
 }

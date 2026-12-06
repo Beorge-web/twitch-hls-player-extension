@@ -2,6 +2,7 @@ import Hls, { Events, ErrorTypes, type ErrorData, type Level } from "hls.js";
 import {
   computeLatencyConfig,
   evaluateLatencyGuard,
+  resolveControllableLatencySec,
   type LatencyConfig,
 } from "../core/latency";
 import { NodeHealthTracker } from "../core/node-health";
@@ -29,6 +30,7 @@ import { AudioCompressor } from "./audio-compressor";
 import type { TwitchInterceptor } from "./twitch-interceptor";
 import {
   UsherClient,
+  type CreateClipResult,
   type LiveDvrInfo,
   type VodDvrPlaylistResult,
 } from "./usher-client";
@@ -37,6 +39,8 @@ export interface HlsEngineCallbacks {
   onTelemetry: (telemetry: PlayerTelemetry) => void;
   onOffline: () => void;
   onFatalFallback?: (reason: string) => void;
+  onBeforeStreamSwitch?: () => void;
+  onPlaybackFrameReady?: () => void;
 }
 
 export class HlsPlayerEngine {
@@ -62,6 +66,10 @@ export class HlsPlayerEngine {
   private isSwitchingDvr = false;
   private isStopping = false;
   private hasStartedPlaying = false;
+  private autoplayMuted = false;
+  private clockSkewMs = 0;
+  private hasCalibratedClock = false;
+  private isCalibratingClock = false;
   private userPaused = false;
   private isFrozen = false;
   private hiddenSinceMs: number | null = null;
@@ -142,7 +150,13 @@ export class HlsPlayerEngine {
 
     if (this.video) {
       if (volumeChanged) this.video.volume = next.volume;
-      if (mutedChanged) this.video.muted = next.muted;
+      if (mutedChanged) {
+        this.video.muted = next.muted;
+        if (this.autoplayMuted) {
+          this.autoplayMuted = false;
+          this.updateTelemetry({ autoplayMuted: false });
+        }
+      }
       this.compressor.applySettings(next.compressor);
     }
 
@@ -160,6 +174,7 @@ export class HlsPlayerEngine {
     const safeVol = Math.min(1, Math.max(0, Number.isFinite(volume) ? volume : 1));
     const safeMuted = Boolean(muted);
     this.settings = { ...this.settings, volume: safeVol, muted: safeMuted };
+    this.autoplayMuted = false;
     if (this.video) {
       this.video.volume = safeVol;
       this.video.muted = safeMuted;
@@ -167,6 +182,42 @@ export class HlsPlayerEngine {
         this.compressor.resumeIfNeeded();
       }
     }
+    this.updateTelemetry({ autoplayMuted: false });
+  }
+
+  public async createClip(): Promise<CreateClipResult> {
+    const abort = this.sessionAbort;
+    if (!this.channel || !abort) {
+      return { kind: "error", reason: "Стрим не активен" };
+    }
+    if (!this.hasCapturedAuth()) {
+      return { kind: "unauthenticated" };
+    }
+    let info = this.dvrInfo;
+    if (!info || !info.broadcasterId || !info.streamId) {
+      info = await this.usherClient.fetchLiveDvrInfo(this.channel, abort.signal);
+      if (abort.signal.aborted || this.sessionAbort !== abort) {
+        return { kind: "aborted" };
+      }
+      if (info) {
+        this.dvrInfo = info;
+      }
+    }
+    if (!info?.broadcasterId || !info?.streamId) {
+      return { kind: "error", reason: "Не удалось получить данные трансляции" };
+    }
+
+    const offsetSeconds =
+      this.dvrActive && this.video && Number.isFinite(this.video.currentTime)
+        ? Math.max(0, Math.floor(this.video.currentTime))
+        : (this.computeLiveDurationSec() ?? 0);
+
+    return this.usherClient.createClip({
+      broadcasterId: info.broadcasterId,
+      broadcastId: info.streamId,
+      offsetSeconds,
+      signal: abort.signal,
+    });
   }
 
   public resumeAudioContextIfNeeded(): void {
@@ -175,6 +226,10 @@ export class HlsPlayerEngine {
 
   public isCompressorActive(): boolean {
     return this.compressor.isActive();
+  }
+
+  public hasCapturedAuth(): boolean {
+    return Boolean(this.interceptor.getAuthHeaders().authorization);
   }
 
   public async resetPlayer(): Promise<boolean> {
@@ -200,6 +255,7 @@ export class HlsPlayerEngine {
     this.video = video;
     this.isStopping = false;
     this.hasStartedPlaying = false;
+    this.autoplayMuted = false;
     this.userPaused = false;
     this.isFrozen = false;
     this.hiddenSinceMs = typeof document !== "undefined" && document.hidden ? Date.now() : null;
@@ -229,7 +285,8 @@ export class HlsPlayerEngine {
 
     // Attach MAIN-world React fiber for twitch-anti-spoiler-extension compatibility!
     attachAntiSpoilerFiber(video, {
-      getLatencySec: () => this.computeBroadcasterLatencySec(),
+      getLatencySec: () =>
+        this.computeBroadcasterLatencySec() ?? this.computeLiveEdgeLatencySec(),
       getDuration: () => Infinity,
     });
 
@@ -238,7 +295,7 @@ export class HlsPlayerEngine {
 
     const usherResult = await this.usherClient.fetchMasterPlaylist(this.channel, {
       avoidNodes: this.nodeHealth.getBlacklistedNodes(),
-      waitForInterceptedMs: 900,
+      waitForInterceptedMs: 280,
       signal: abort.signal,
     });
 
@@ -278,7 +335,52 @@ export class HlsPlayerEngine {
     this.mountHlsInstance(usherResult.masterUrl, usherResult.manifestText, usherResult.node);
     this.startLoops();
     void this.loadDvrInfoAsync(this.channel, abort);
+    void this.calibrateClockSkewAsync(abort);
     return true;
+  }
+
+  /**
+   * Calibrates local PC clock skew against Twitch's same-origin HTTP Date header once per session
+   * so `#EXT-X-PROGRAM-DATE-TIME` latency stays accurate even if the OS clock is off.
+   */
+  private async calibrateClockSkewAsync(abort: AbortController): Promise<void> {
+    if (this.hasCalibratedClock || this.isCalibratingClock || abort.signal.aborted) return;
+    if (typeof window === "undefined" || !window.location.hostname.endsWith("twitch.tv")) {
+      return;
+    }
+    this.isCalibratingClock = true;
+    const timeoutController = new AbortController();
+    const onExternalAbort = () => timeoutController.abort();
+    abort.signal.addEventListener("abort", onExternalAbort, { once: true });
+    const timer = setTimeout(() => timeoutController.abort(), 4000);
+    try {
+      const rawFetch = this.interceptor.getRawFetch();
+      const tBefore = Date.now();
+      const res = await rawFetch("/robots.txt", {
+        method: "GET",
+        cache: "no-store",
+        signal: timeoutController.signal,
+      });
+      const tAfter = Date.now();
+      const dateHeader = res.headers.get("date");
+      if (!dateHeader) return;
+      const serverMs = Date.parse(dateHeader);
+      if (!Number.isFinite(serverMs)) return;
+      const skew = Math.round((tBefore + tAfter) / 2 - serverMs);
+      // Only apply non-trivial skew (>= 1.5s) within sanity bounds (< 24h)
+      if (Math.abs(skew) >= 1500 && Math.abs(skew) < 86_400_000) {
+        this.clockSkewMs = skew;
+      } else {
+        this.clockSkewMs = 0;
+      }
+      this.hasCalibratedClock = true;
+    } catch {
+      // retry on next session if transient
+    } finally {
+      clearTimeout(timer);
+      abort.signal.removeEventListener("abort", onExternalAbort);
+      this.isCalibratingClock = false;
+    }
   }
 
   private async loadDvrInfoAsync(channel: string, abort: AbortController): Promise<void> {
@@ -301,7 +403,7 @@ export class HlsPlayerEngine {
     if (this.dvrInfo.createdAtMs !== null) {
       return Math.max(
         this.dvrInfo.lengthSeconds,
-        Math.floor((Date.now() - this.dvrInfo.createdAtMs) / 1000)
+        Math.floor((Date.now() - this.clockSkewMs - this.dvrInfo.createdAtMs) / 1000)
       );
     }
     return this.dvrInfo.lengthSeconds > 0 ? this.dvrInfo.lengthSeconds : null;
@@ -463,7 +565,9 @@ export class HlsPlayerEngine {
     this.isSwitchingDvr = false;
     this.isStopping = false;
     this.hasStartedPlaying = false;
+    this.autoplayMuted = false;
     this.userPaused = false;
+    this.callbacks.onPlaybackFrameReady?.();
     this.isFrozen = false;
     this.hiddenSinceMs = null;
     this.lastWakeAtMs = 0;
@@ -513,6 +617,7 @@ export class HlsPlayerEngine {
       }
 
       if (result.kind === "offline") {
+        this.callbacks.onPlaybackFrameReady?.();
         this.updateTelemetry({ status: "offline", active: false });
         this.callbacks.onOffline();
         return false;
@@ -524,6 +629,7 @@ export class HlsPlayerEngine {
           this.hadErrorWhileHidden = true;
           return false;
         }
+        this.callbacks.onPlaybackFrameReady?.();
         this.updateTelemetry({
           status: !isFatal && this.hls ? "playing" : "error",
           lastError: result.reason,
@@ -559,6 +665,7 @@ export class HlsPlayerEngine {
           `Нода: ${prevNode ?? "?"} → ${result.node ?? "?"} (${reasonRu})`
         );
       }
+      this.callbacks.onBeforeStreamSwitch?.();
       this.mountHlsInstance(result.masterUrl, result.manifestText, result.node);
       this.emitTelemetry();
       return true;
@@ -591,10 +698,20 @@ export class HlsPlayerEngine {
 
     if (index >= 0 && index < this.hls.levels.length) {
       this.activeQualityOverride = index;
-      // Lock level strictly so hls.js never drops to 160p!
-      this.hls.currentLevel = index;
-      this.hls.nextLevel = index;
-      this.hls.loadLevel = index;
+      // Smooth switch at next segment boundary when already playing to avoid buffer flush freeze;
+      // lock immediately on initial startup so playback begins at Source without low-res ramp.
+      if (
+        this.hasStartedPlaying &&
+        this.hls.currentLevel >= 0 &&
+        this.hls.currentLevel !== index
+      ) {
+        this.hls.nextLevel = index;
+        this.hls.loadLevel = index;
+      } else {
+        this.hls.currentLevel = index;
+        this.hls.nextLevel = index;
+        this.hls.loadLevel = index;
+      }
 
       const opt = this.telemetry.qualities.find((q) => q.index === index);
       this.updateTelemetry({
@@ -639,10 +756,14 @@ export class HlsPlayerEngine {
   private playVideoWithFallback(): void {
     const video = this.video;
     if (!video) return;
-    video.play().catch(() => {
-      // If autoplay with sound is blocked by Chrome policy, start muted gracefully
-      if (this.video === video && !video.muted) {
+    video.play().catch((err: unknown) => {
+      // Only force-mute when Chrome autoplay policy explicitly blocks playback with audio;
+      // never mute on AbortError from a pause/node-switch interrupting play().
+      const name = (err as { name?: string } | null)?.name;
+      if (name === "NotAllowedError" && this.video === video && !video.muted) {
         video.muted = true;
+        this.autoplayMuted = true;
+        this.updateTelemetry({ autoplayMuted: true });
         video.play().catch(() => {});
       }
     });
@@ -845,6 +966,7 @@ export class HlsPlayerEngine {
         return;
       }
 
+      this.callbacks.onPlaybackFrameReady?.();
       this.updateTelemetry({
         status: "error",
         lastError: `${data.type}: ${data.details}`,
@@ -925,6 +1047,7 @@ export class HlsPlayerEngine {
       this.hasStartedPlaying = true;
       this.userPaused = false;
       this.hadErrorWhileHidden = false;
+      this.callbacks.onPlaybackFrameReady?.();
       if (!this.isSwitchingNode) {
         this.updateTelemetry({ status: "playing", lastError: null });
       }
@@ -1053,7 +1176,10 @@ export class HlsPlayerEngine {
       videoPaused: this.video.paused,
       readyState: this.video.readyState,
       bufferSec: this.computeForwardBufferSec(),
-      effectiveLatencySec: this.computeBroadcasterLatencySec(),
+      effectiveLatencySec: resolveControllableLatencySec(
+        this.computeBroadcasterLatencySec(),
+        this.dvrActive ? null : this.computeLiveEdgeLatencySec()
+      ),
       hardSeekThresholdSec: this.latencyConfig.hardSeekThresholdSec,
       hiddenDurationMs,
       wasFrozen,
@@ -1165,7 +1291,12 @@ export class HlsPlayerEngine {
       return;
     }
 
-    const effectiveLatency = this.computeBroadcasterLatencySec();
+    const broadcasterLatency = this.computeBroadcasterLatencySec();
+    const liveEdgeLatency = this.computeLiveEdgeLatencySec();
+    const effectiveLatency = resolveControllableLatencySec(
+      broadcasterLatency,
+      liveEdgeLatency
+    );
     const bufferSec = this.computeForwardBufferSec();
     const action = evaluateLatencyGuard({
       effectiveLatencySec: effectiveLatency,
@@ -1204,6 +1335,8 @@ export class HlsPlayerEngine {
       broadcasterLatencySec: broadcasterLatency,
       liveEdgeLatencySec: liveEdgeLatency,
       bufferSec,
+      playbackRate: this.video ? Math.round(this.video.playbackRate * 100) / 100 : 1,
+      autoplayMuted: Boolean(this.autoplayMuted && this.video?.muted),
       compressorActive: this.compressor.isActive(),
       compressorReductionDb: this.compressor.getReductionDb(),
       dvrAvailable: Boolean(this.dvrInfo?.available),
@@ -1230,7 +1363,7 @@ export class HlsPlayerEngine {
 
     const playingDate = this.hls.playingDate;
     if (playingDate instanceof Date) {
-      const diffSec = (Date.now() - playingDate.getTime()) / 1000;
+      const diffSec = (Date.now() - this.clockSkewMs - playingDate.getTime()) / 1000;
       const maxCap = this.dvrActive ? 86_400 : 300;
       if (Number.isFinite(diffSec) && diffSec >= 0 && diffSec < maxCap) {
         return Math.round(diffSec * 100) / 100;
@@ -1244,7 +1377,7 @@ export class HlsPlayerEngine {
       }
     }
 
-    return this.computeLiveEdgeLatencySec();
+    return null;
   }
 
   private computeForwardBufferSec(): number {

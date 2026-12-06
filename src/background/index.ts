@@ -1,3 +1,4 @@
+import { resolveControllableLatencySec } from "../core/latency";
 import { DEFAULT_SETTINGS, type PlayerTelemetry } from "../core/types";
 
 const STORAGE_KEY = "thp_settings";
@@ -22,16 +23,20 @@ chrome.runtime.onMessage.addListener((message, sender) => {
   if (!t) return;
 
   if (t.active && (t.status === "playing" || t.status === "loading" || t.status === "switching-node")) {
+    const lat = resolveControllableLatencySec(
+      t.broadcasterLatencySec,
+      t.liveEdgeLatencySec
+    );
     const badgeText =
       t.status === "switching-node"
         ? "SW"
-        : t.broadcasterLatencySec !== null
-          ? `${t.broadcasterLatencySec.toFixed(0)}s`
+        : lat !== null
+          ? `${lat.toFixed(0)}s`
           : "HLS";
     const color =
       t.status === "switching-node"
         ? "#f5a623"
-        : t.broadcasterLatencySec !== null && t.broadcasterLatencySec > 5.5
+        : lat !== null && lat > 5.5
           ? "#eb0400"
           : "#00b874";
 

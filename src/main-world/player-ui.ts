@@ -1,3 +1,4 @@
+import { resolveControllableLatencySec } from "../core/latency";
 import {
   FFZ_DEFAULT_COMPRESSOR,
   type CompressorSettings,
@@ -76,10 +77,25 @@ function ensureUiStyles(): void {
       z-index: 1;
       pointer-events: none;
     }
+    .thp-freeze-frame {
+      position: absolute;
+      inset: 0;
+      display: block;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      z-index: 2;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.16s ease;
+    }
+    .thp-freeze-frame.visible {
+      opacity: 1;
+    }
     .thp-click-layer {
       position: absolute;
       inset: 0;
-      z-index: 2;
+      z-index: 3;
       cursor: pointer;
       pointer-events: auto;
     }
@@ -97,13 +113,41 @@ function ensureUiStyles(): void {
       border-top-color: #9146ff;
       border-radius: 50%;
       animation: thp-spin 0.75s linear infinite;
-      z-index: 3;
+      z-index: 4;
       pointer-events: none;
       opacity: 0;
       transition: opacity 0.15s ease;
     }
     .thp-spinner.visible {
       opacity: 1;
+    }
+    .thp-unmute-banner {
+      position: absolute;
+      top: 14px;
+      left: 14px;
+      z-index: 55;
+      display: none;
+      align-items: center;
+      gap: 7px;
+      height: 34px;
+      padding: 0 13px;
+      border: 1px solid rgba(255, 255, 255, 0.22);
+      border-radius: 6px;
+      background: rgba(14, 14, 16, 0.88);
+      color: #fff;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+      pointer-events: auto;
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.55);
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+    .thp-unmute-banner.visible {
+      display: inline-flex;
+    }
+    .thp-unmute-banner:hover {
+      background: #9146ff;
+      border-color: #a970ff;
     }
     @keyframes thp-spin {
       to { transform: translate(-50%, -50%) rotate(360deg); }
@@ -313,6 +357,19 @@ function ensureUiStyles(): void {
     .thp-btn.thp-btn-active:hover {
       background: rgba(0, 230, 138, 0.28);
     }
+    .thp-btn.thp-btn-open {
+      color: #bf94ff;
+      background: rgba(145, 70, 255, 0.24);
+    }
+    .thp-btn.thp-btn-open:hover {
+      background: rgba(145, 70, 255, 0.34);
+    }
+    .thp-btn[data-thp-btn="settings"] svg {
+      transition: transform 0.2s ease;
+    }
+    .thp-btn[data-thp-btn="settings"].thp-btn-open svg {
+      transform: rotate(45deg);
+    }
     /* Quality pill badge matching screenshot: "1080P60 (ИСТОЧНИК)" */
     .thp-quality-pill {
       height: 24px;
@@ -331,6 +388,10 @@ function ensureUiStyles(): void {
     }
     .thp-quality-pill:hover {
       background: #fff;
+    }
+    .thp-quality-pill.thp-btn-open {
+      background: #bf94ff;
+      color: #0e0e10;
     }
     /* Clip pill button matching screenshot: "[icon] Клип" */
     .thp-clip-pill {
@@ -351,6 +412,10 @@ function ensureUiStyles(): void {
     }
     .thp-clip-pill:hover {
       background: rgba(54, 54, 62, 0.94);
+    }
+    .thp-clip-pill:disabled {
+      opacity: 0.55;
+      cursor: wait;
     }
     .thp-vol-wrap {
       display: inline-flex;
@@ -645,8 +710,12 @@ export class PlayerUi {
   private pillDot: HTMLSpanElement | null = null;
   private pillText: HTMLSpanElement | null = null;
   private qualityBtn: HTMLButtonElement | null = null;
+  private clipBtn: HTMLButtonElement | null = null;
+  private gearBtn: HTMLButtonElement | null = null;
   private pipBtn: HTMLButtonElement | null = null;
   private theaterBtn: HTMLButtonElement | null = null;
+  private freezeCanvas: HTMLCanvasElement | null = null;
+  private unmuteBannerBtn: HTMLButtonElement | null = null;
   private spinner: HTMLDivElement | null = null;
   private toast: HTMLDivElement | null = null;
 
@@ -667,7 +736,9 @@ export class PlayerUi {
   private resetClickTimer: ReturnType<typeof setTimeout> | null = null;
   private lastQualitiesKey = "";
   private activeQualityIndex = -1;
+  private suppressNextClickToggle = false;
   private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
+  private outsidePointerHandler: ((e: PointerEvent) => void) | null = null;
   private fsHandler: (() => void) | null = null;
   private containerActivityHandler: (() => void) | null = null;
   private containerLeaveHandler: (() => void) | null = null;
@@ -709,10 +780,32 @@ export class PlayerUi {
     video.volume = settings.volume;
     video.muted = settings.muted;
 
+    const freezeCanvas = document.createElement("canvas");
+    freezeCanvas.className = "thp-freeze-frame";
+
+    const unmuteBannerBtn = document.createElement("button");
+    unmuteBannerBtn.type = "button";
+    unmuteBannerBtn.className = "thp-unmute-banner";
+    unmuteBannerBtn.setAttribute("data-thp-btn", "unmute-banner");
+    unmuteBannerBtn.innerHTML = `${SVG_VOL_MUTE}<span>Включить звук</span>`;
+    unmuteBannerBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.actions.onUserInteraction();
+      const targetVol =
+        this.settingsSnapshot && this.settingsSnapshot.volume > 0
+          ? this.settingsSnapshot.volume
+          : 1;
+      this.actions.onVolumeChange(targetVol, false);
+    });
+
     const clickLayer = document.createElement("div");
     clickLayer.className = "thp-click-layer";
     clickLayer.addEventListener("click", () => {
       this.actions.onUserInteraction();
+      if (this.suppressNextClickToggle) {
+        this.suppressNextClickToggle = false;
+        return;
+      }
       this.closePopovers();
       this.actions.onTogglePlayPause();
     });
@@ -934,6 +1027,7 @@ export class PlayerUi {
       this.statsPopover?.classList.remove("open");
       this.qualityMenu?.classList.remove("open");
       this.compPopover?.classList.toggle("open");
+      this.syncPopoverStates();
     });
 
     // FFZ Gain slider pill (appears right next to Compressor when ON)
@@ -955,11 +1049,11 @@ export class PlayerUi {
     });
     gainWrap.append(gainSliderBar, gainBarText);
 
-    // Compact HLS status pill (node + latency)
+    // Compact HLS status pill (node + latency + catch-up rate; click snaps to live)
     const pillBtn = document.createElement("button");
     pillBtn.type = "button";
     pillBtn.className = "thp-pill";
-    pillBtn.title = "Статистика и окно задержки HLS (2–5с)";
+    pillBtn.title = "Нажмите для синхронизации с прямым эфиром";
     const pillDot = document.createElement("span");
     pillDot.className = "thp-pill-dot";
     const pillText = document.createElement("span");
@@ -967,9 +1061,9 @@ export class PlayerUi {
     pillBtn.append(pillDot, pillText);
     pillBtn.style.display = settings.showHudPill ? "inline-flex" : "none";
     pillBtn.addEventListener("click", () => {
-      this.qualityMenu?.classList.remove("open");
-      this.compPopover?.classList.remove("open");
-      this.statsPopover?.classList.toggle("open");
+      this.closePopovers();
+      this.actions.onSnapToLive();
+      this.showToast("Синхронизация с эфиром");
     });
 
     left.append(playBtn, volWrap, compBtn, gainWrap, pillBtn);
@@ -992,10 +1086,12 @@ export class PlayerUi {
     qualityBtn.title = "Качество видео";
     qualityBtn.textContent = "SOURCE";
     qualityBtn.setAttribute("data-thp-btn", "quality");
+    qualityBtn.setAttribute("aria-expanded", "false");
     qualityBtn.addEventListener("click", () => {
       this.statsPopover?.classList.remove("open");
       this.compPopover?.classList.remove("open");
       this.qualityMenu?.classList.toggle("open");
+      this.syncPopoverStates();
     });
 
     // 2. Clip pill
@@ -1014,8 +1110,10 @@ export class PlayerUi {
       this.qualityMenu?.classList.remove("open");
       this.compPopover?.classList.remove("open");
       this.statsPopover?.classList.toggle("open");
+      this.syncPopoverStates();
     });
     gearBtn.setAttribute("data-thp-btn", "settings");
+    gearBtn.setAttribute("aria-expanded", "false");
 
     // 4. Theater Mode
     const theaterBtn = this.makeBtn("Театральный режим (Alt+T)", SVG_THEATER, () => {
@@ -1081,8 +1179,10 @@ export class PlayerUi {
 
     root.append(
       video,
+      freezeCanvas,
       clickLayer,
       spinner,
+      unmuteBannerBtn,
       toast,
       hud,
       statsPopover,
@@ -1139,10 +1239,22 @@ export class PlayerUi {
     // Keyboard shortcuts (never steal typing from chat or inputs!)
     this.keydownHandler = (e: KeyboardEvent) => {
       if (!this.root || !this.video) return;
-      if (isEditableTarget(e.target)) return;
       if (e.ctrlKey || e.metaKey) return;
 
       const key = e.key.toLowerCase();
+      if (
+        key === "escape" &&
+        hasOpenPopover() &&
+        (!isEditableTarget(e.target) ||
+          (e.target instanceof Node && this.root.contains(e.target)))
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.closePopovers();
+        return;
+      }
+
+      if (isEditableTarget(e.target)) return;
       if (e.altKey && key === "t") {
         e.preventDefault();
         e.stopPropagation();
@@ -1204,6 +1316,23 @@ export class PlayerUi {
     };
     window.addEventListener("keydown", this.keydownHandler, true);
 
+    this.outsidePointerHandler = (e: PointerEvent) => {
+      if (!hasOpenPopover()) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.closest(
+          '.thp-popover, .thp-menu, [data-thp-btn="settings"], [data-thp-btn="quality"], [data-thp-btn="compressor"]'
+        )
+      ) {
+        return;
+      }
+      if (target?.closest(".thp-click-layer")) {
+        this.suppressNextClickToggle = true;
+      }
+      this.closePopovers();
+    };
+    document.addEventListener("pointerdown", this.outsidePointerHandler, true);
+
     this.root = root;
     this.video = video;
     this.timelineSection = timelineSection;
@@ -1224,8 +1353,12 @@ export class PlayerUi {
     this.pillDot = pillDot;
     this.pillText = pillText;
     this.qualityBtn = qualityBtn;
+    this.clipBtn = clipBtn;
+    this.gearBtn = gearBtn;
     this.pipBtn = pipBtn;
     this.theaterBtn = theaterBtn;
+    this.freezeCanvas = freezeCanvas;
+    this.unmuteBannerBtn = unmuteBannerBtn;
     this.spinner = spinner;
     this.toast = toast;
     this.statsPopover = statsPopover;
@@ -1279,6 +1412,10 @@ export class PlayerUi {
       window.removeEventListener("keydown", this.keydownHandler, true);
       this.keydownHandler = null;
     }
+    if (this.outsidePointerHandler) {
+      document.removeEventListener("pointerdown", this.outsidePointerHandler, true);
+      this.outsidePointerHandler = null;
+    }
     if (this.fsHandler) {
       document.removeEventListener("fullscreenchange", this.fsHandler);
       this.fsHandler = null;
@@ -1322,8 +1459,12 @@ export class PlayerUi {
     this.pillDot = null;
     this.pillText = null;
     this.qualityBtn = null;
+    this.clipBtn = null;
+    this.gearBtn = null;
     this.pipBtn = null;
     this.theaterBtn = null;
+    this.freezeCanvas = null;
+    this.unmuteBannerBtn = null;
     this.spinner = null;
     this.toast = null;
     this.statsPopover = null;
@@ -1338,6 +1479,35 @@ export class PlayerUi {
     this.compTogglePopoverBtn = null;
     this.lastQualitiesKey = "";
     this.isDraggingSeek = false;
+    this.suppressNextClickToggle = false;
+  }
+
+  public captureFreezeFrame(): void {
+    const video = this.video;
+    const canvas = this.freezeCanvas;
+    if (!video || !canvas || video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
+      return;
+    }
+    try {
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      canvas.classList.add("visible");
+    } catch {
+      // ignore cross-origin or decode errors
+    }
+  }
+
+  public clearFreezeFrame(): void {
+    if (!this.freezeCanvas) return;
+    this.freezeCanvas.classList.remove("visible");
+  }
+
+  public setClipBusy(busy: boolean): void {
+    if (!this.clipBtn) return;
+    this.clipBtn.disabled = busy;
   }
 
   public updateSettings(settings: ExtensionSettings): void {
@@ -1361,6 +1531,11 @@ export class PlayerUi {
     if (this.spinner) {
       const showSpinner = t.status === "loading" || t.status === "switching-node";
       this.spinner.classList.toggle("visible", showSpinner);
+    }
+
+    if (this.unmuteBannerBtn) {
+      const showUnmute = Boolean(t.autoplayMuted && this.video?.muted && t.active);
+      this.unmuteBannerBtn.classList.toggle("visible", showUnmute);
     }
 
     // Update DVR timeline bar & timestamp (ONLY visible when stream has an active VOD recording!)
@@ -1406,7 +1581,10 @@ export class PlayerUi {
     }
 
     // Status pill
-    const lat = t.broadcasterLatencySec ?? t.liveEdgeLatencySec;
+    const lat = resolveControllableLatencySec(
+      t.broadcasterLatencySec,
+      t.liveEdgeLatencySec
+    );
     const latText = t.dvrActive
       ? "DVR"
       : lat !== null
@@ -1415,7 +1593,11 @@ export class PlayerUi {
     const nodeText = t.node ?? "edge";
 
     if (this.pillText) {
-      this.pillText.textContent = `${nodeText} · ${latText}`;
+      const rateSuffix =
+        !t.dvrActive && t.playbackRate > 1.01
+          ? ` · ${t.playbackRate.toFixed(2)}x`
+          : "";
+      this.pillText.textContent = `${nodeText} · ${latText}${rateSuffix}`;
     }
     if (this.pillDot) {
       this.pillDot.classList.remove("warn", "bad");
@@ -1564,6 +1746,7 @@ export class PlayerUi {
     openCompBtn.addEventListener("click", () => {
       this.statsPopover?.classList.remove("open");
       this.compPopover?.classList.toggle("open");
+      this.syncPopoverStates();
     });
 
     const disableBtn = document.createElement("button");
@@ -1796,10 +1979,24 @@ export class PlayerUi {
     }
   }
 
+  private syncPopoverStates(): void {
+    const statsOpen = Boolean(this.statsPopover?.classList.contains("open"));
+    const qualityOpen = Boolean(this.qualityMenu?.classList.contains("open"));
+    if (this.gearBtn) {
+      this.gearBtn.classList.toggle("thp-btn-open", statsOpen);
+      this.gearBtn.setAttribute("aria-expanded", String(statsOpen));
+    }
+    if (this.qualityBtn) {
+      this.qualityBtn.classList.toggle("thp-btn-open", qualityOpen);
+      this.qualityBtn.setAttribute("aria-expanded", String(qualityOpen));
+    }
+  }
+
   private closePopovers(): void {
     this.statsPopover?.classList.remove("open");
     this.compPopover?.classList.remove("open");
     this.qualityMenu?.classList.remove("open");
+    this.syncPopoverStates();
   }
 
   private makeBtn(title: string, html: string, onClick: () => void): HTMLButtonElement {

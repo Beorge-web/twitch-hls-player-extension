@@ -99,6 +99,8 @@ export interface PlayerTelemetry {
   nodeSwitches: number;
   realStalls: number;
   playlistRttMs: number | null;
+  playbackRate: number;
+  autoplayMuted: boolean;
   compressorActive: boolean;
   compressorReductionDb: number;
   dvrAvailable: boolean;
@@ -128,6 +130,8 @@ export function createEmptyTelemetry(channel: string | null = null): PlayerTelem
     nodeSwitches: 0,
     realStalls: 0,
     playlistRttMs: null,
+    playbackRate: 1,
+    autoplayMuted: false,
     compressorActive: false,
     compressorReductionDb: 0,
     dvrAvailable: false,
