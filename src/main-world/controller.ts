@@ -83,14 +83,6 @@ export class MainWorldController {
         const nextComp = clampCompressorSettings({ ...base, ...patch });
         this.applyLocalSettingsPatch({ compressor: nextComp });
       },
-      onSwitchNode: () => {
-        void this.engine.switchNode("manual").then((ok) => {
-          const node = this.engine.getTelemetry().node;
-          this.ui.showToast(
-            ok && node ? `Нода: ${node}` : "Не удалось сменить ноду"
-          );
-        });
-      },
       onResetPlayer: () => {
         void this.engine.resetPlayer().then((ok) => {
           const node = this.engine.getTelemetry().node;
@@ -299,7 +291,16 @@ export class MainWorldController {
         void this.engine.switchNode("popup");
         break;
       case "RESET_PLAYER":
-        void this.engine.resetPlayer();
+        if (this.engine.getVideo()?.isConnected && this.engine.getTelemetry().active) {
+          void this.engine.resetPlayer();
+        } else if (
+          this.currentRoute.kind === "live-channel" &&
+          this.currentRoute.channel &&
+          this.settings.enabled
+        ) {
+          this.containerWaitExhausted = false;
+          this.onRouteEvaluated(true);
+        }
         break;
       case "CLEAR_LOGS":
         this.engine.clearLogs();

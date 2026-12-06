@@ -22,6 +22,7 @@ const els = {
   panelMain: document.getElementById("panelMain") as HTMLDivElement,
   panelLogs: document.getElementById("panelLogs") as HTMLDivElement,
   switchNodeBtn: document.getElementById("switchNodeBtn") as HTMLButtonElement,
+  errorBanner: document.getElementById("errorBanner") as HTMLDivElement,
   mNode: document.getElementById("mNode") as HTMLSpanElement,
   mLatency: document.getElementById("mLatency") as HTMLSpanElement,
   mBuffer: document.getElementById("mBuffer") as HTMLSpanElement,
@@ -147,10 +148,13 @@ function renderLogs(t: PlayerTelemetry | null): void {
 
 function renderTelemetry(t: PlayerTelemetry | null): void {
   latestTelemetry = t;
-  els.statusDot.classList.remove("live", "warn");
+  els.statusDot.classList.remove("live", "warn", "error");
+  els.errorBanner.hidden = true;
+  els.errorBanner.textContent = "";
 
   if (!t || !t.channel) {
     els.channelSubtitle.textContent = "Откройте live-стрим на twitch.tv";
+    els.switchNodeBtn.textContent = "Сбросить плеер";
     els.switchNodeBtn.disabled = true;
     els.mNode.textContent = "—";
     els.mLatency.textContent = "—";
@@ -168,6 +172,12 @@ function renderTelemetry(t: PlayerTelemetry | null): void {
   } else if (t.status === "switching-node" || t.status === "loading") {
     els.statusDot.classList.add("warn");
     els.channelSubtitle.textContent = `twitch.tv/${t.channel} · ${t.status === "switching-node" ? "Смена ноды..." : "Загрузка..."}`;
+  } else if (t.status === "error") {
+    els.statusDot.classList.add("error");
+    els.channelSubtitle.textContent = `twitch.tv/${t.channel} · Ошибка запуска`;
+    els.errorBanner.textContent =
+      t.lastError || "Не удалось подключиться к HLS — работает родной плеер Twitch";
+    els.errorBanner.hidden = false;
   } else if (t.status === "disabled") {
     els.channelSubtitle.textContent = `twitch.tv/${t.channel} · Родной плеер`;
   } else if (t.status === "offline") {
@@ -176,7 +186,9 @@ function renderTelemetry(t: PlayerTelemetry | null): void {
     els.channelSubtitle.textContent = `twitch.tv/${t.channel} · Ожидание`;
   }
 
-  els.switchNodeBtn.disabled = !t.active;
+  const isError = t.status === "error";
+  els.switchNodeBtn.textContent = isError ? "Повторить" : "Сбросить плеер";
+  els.switchNodeBtn.disabled = !t.active && !isError;
   els.mNode.textContent = t.node ?? "—";
   const lat = resolveControllableLatencySec(
     t.broadcasterLatencySec,
@@ -306,7 +318,7 @@ async function init(): Promise<void> {
     chrome.tabs
       .sendMessage(activeTabId, {
         type: "THP_COMMAND",
-        command: { action: "SWITCH_NODE" },
+        command: { action: "RESET_PLAYER" },
       })
       .catch(() => {});
   });

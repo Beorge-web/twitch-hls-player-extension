@@ -8,8 +8,8 @@ import {
 const PUBLIC_TWITCH_WEB_CLIENT_ID = "kimne78kx3ncx6brgo4mv6wki5h1ko";
 
 const PLAYBACK_ACCESS_TOKEN_QUERY = `
-query PlaybackAccessToken($login: String!, $isLive: Boolean!, $vodID: ID!, $isVod: Boolean!, $playerType: String!) {
-  streamPlaybackAccessToken(channelName: $login, params: {platform: "web", playerBackend: "mediaplayer", playerType: $playerType}) @include(if: $isLive) {
+query PlaybackAccessToken($login: String!, $playerType: String!) {
+  streamPlaybackAccessToken(channelName: $login, params: {platform: "web", playerBackend: "mediaplayer", playerType: $playerType}) {
     value
     signature
   }
@@ -119,17 +119,21 @@ export class UsherClient {
   ): Promise<UsherFetchResult> {
     const normalizedChannel = channel.trim().toLowerCase();
     const avoidSet = new Set((options.avoidNodes ?? []).map((n) => n.toLowerCase()));
-    const maxProbes = Math.max(1, avoidSet.size > 0 ? (options.maxNodeProbes ?? 4) : 1);
+    const hasAvoidNodes = avoidSet.size > 0;
+    const maxProbes = Math.max(
+      hasAvoidNodes ? (options.maxNodeProbes ?? 4) : (options.maxNodeProbes ?? 2),
+      1
+    );
 
     let token = await this.resolveAccessToken(
       normalizedChannel,
       Boolean(options.forceFreshToken),
-      options.waitForInterceptedMs ?? 900,
+      options.waitForInterceptedMs ?? 400,
       options.signal
     );
 
     if (!token) {
-      return { kind: "error", reason: "Failed to acquire Twitch PlaybackAccessToken" };
+      return { kind: "error", reason: "Не удалось получить токен воспроизведения Twitch" };
     }
 
     let bestFallback: {
@@ -150,12 +154,12 @@ export class UsherClient {
 
       if (!response) {
         if (attempt < maxProbes) {
-          await sleep(200, options.signal);
+          await sleep(250, options.signal);
           continue;
         }
         return bestFallback
           ? { kind: "live", ...bestFallback }
-          : { kind: "error", reason: "Usher request timed out" };
+          : { kind: "error", reason: "Таймаут ответа от Twitch Usher" };
       }
 
       if (response.status === 404) {
@@ -171,7 +175,7 @@ export class UsherClient {
           attempt -= 1; // retry this probe with fresh token
           continue;
         }
-        return { kind: "error", reason: `Usher rejected token (HTTP ${response.status})` };
+        return { kind: "error", reason: `Usher отклонил токен (HTTP ${response.status})` };
       }
 
       if (!response.ok) {
@@ -181,7 +185,7 @@ export class UsherClient {
         }
         return bestFallback
           ? { kind: "live", ...bestFallback }
-          : { kind: "error", reason: `Usher HTTP ${response.status}` };
+          : { kind: "error", reason: `Ошибка Twitch Usher (HTTP ${response.status})` };
       }
 
       const manifestText = await response.text();
@@ -507,7 +511,17 @@ export class UsherClient {
     }
 
     if (signal?.aborted) return null;
-    return this.requestGqlToken(channel, signal);
+    const direct = await this.requestGqlToken(channel, signal);
+    if (direct || signal?.aborted) return direct;
+
+    // If our direct GQL request failed (e.g. transient network/integrity hiccup),
+    // wait briefly for Twitch's own native PlaybackAccessToken request to arrive.
+    if (!forceFresh) {
+      const lateExisting = this.interceptor.getFreshToken(channel);
+      if (lateExisting) return lateExisting;
+      return this.interceptor.waitForToken(channel, 1200, signal);
+    }
+    return null;
   }
 
   private async requestGqlToken(
@@ -515,50 +529,22 @@ export class UsherClient {
     signal?: AbortSignal
   ): Promise<CapturedAccessToken | null> {
     if (signal?.aborted) return null;
-    const auth = this.interceptor.getAuthHeaders();
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      "Client-ID": auth.clientId || PUBLIC_TWITCH_WEB_CLIENT_ID,
-    };
-    if (auth.authorization) headers["Authorization"] = auth.authorization;
-    if (auth.clientIntegrity) headers["Client-Integrity"] = auth.clientIntegrity;
-    if (auth.deviceId) headers["X-Device-Id"] = auth.deviceId;
-    if (auth.clientSessionId) headers["Client-Session-Id"] = auth.clientSessionId;
-
-    const body = JSON.stringify({
+    const payload = {
       operationName: "PlaybackAccessToken",
       query: PLAYBACK_ACCESS_TOKEN_QUERY,
       variables: {
-        isLive: true,
         login: channel,
-        isVod: false,
-        vodID: "",
         playerType: "site",
       },
-    });
+    };
 
-    const rawFetch = this.interceptor.getRawFetch();
-    const controller = new AbortController();
-    const onAbort = () => controller.abort();
-    signal?.addEventListener("abort", onAbort, { once: true });
-    const timer = setTimeout(() => controller.abort(), 4500);
-
-    try {
-      const res = await rawFetch("https://gql.twitch.tv/gql", {
-        method: "POST",
-        headers,
-        body,
-        credentials: "include",
-        signal: controller.signal,
-      });
-
-      if (!res.ok) return null;
-      const json = (await res.json()) as {
-        data?: { streamPlaybackAccessToken?: { value?: string; signature?: string } };
-      };
+    const extractToken = (
+      json: {
+        data?: { streamPlaybackAccessToken?: { value?: string; signature?: string } | null };
+      } | null
+    ): CapturedAccessToken | null => {
       const tok = json?.data?.streamPlaybackAccessToken;
       if (!tok?.value || !tok?.signature) return null;
-
       const meta = parseTwitchTokenMetadata(tok.value);
       const entry: CapturedAccessToken = {
         channel: meta.channel || channel,
@@ -569,12 +555,44 @@ export class UsherClient {
       };
       this.interceptor.storeToken(entry);
       return entry;
-    } catch {
-      return null;
-    } finally {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
+    };
+
+    const auth = this.interceptor.getAuthHeaders();
+    const hasCustomAuth = Boolean(auth.authorization || auth.clientIntegrity);
+
+    // Attempt 1: with user's captured session headers (preserves Turbo / sub benefits)
+    if (hasCustomAuth) {
+      const authedHeaders: Record<string, string> = {
+        "Content-Type": "application/json",
+        "Client-ID": auth.clientId || PUBLIC_TWITCH_WEB_CLIENT_ID,
+      };
+      if (auth.authorization) authedHeaders["Authorization"] = auth.authorization;
+      if (auth.clientIntegrity) authedHeaders["Client-Integrity"] = auth.clientIntegrity;
+      if (auth.deviceId) authedHeaders["X-Device-Id"] = auth.deviceId;
+      if (auth.clientSessionId) authedHeaders["Client-Session-Id"] = auth.clientSessionId;
+
+      const authedJson = await this.sendGqlOnce<{
+        data?: { streamPlaybackAccessToken?: { value?: string; signature?: string } | null };
+      }>(payload, authedHeaders, "include", signal);
+      const authedTok = extractToken(authedJson);
+      if (authedTok) return authedTok;
+      if (signal?.aborted) return null;
     }
+
+    // Attempt 2: clean public Twitch web Client-ID without Client-Integrity
+    // Avoids GQL rejecting non-persisted queries when Client-Integrity is stale/strict.
+    const publicJson = await this.sendGqlOnce<{
+      data?: { streamPlaybackAccessToken?: { value?: string; signature?: string } | null };
+    }>(
+      payload,
+      {
+        "Content-Type": "application/json",
+        "Client-ID": PUBLIC_TWITCH_WEB_CLIENT_ID,
+      },
+      "omit",
+      signal
+    );
+    return extractToken(publicJson);
   }
 
   private async fetchWithTimeout(

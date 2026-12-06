@@ -4,14 +4,14 @@ Resilience & popup telemetry protects playback against mid-stream CDN stalls wit
 
 ## Sub-features
 
-- `manual-reset` clicks `[data-thp-btn="reset"]` to refresh the token/edge session and resume playback.
-- `popup-telemetry` renders live channel, node, latency, buffer, quality, hedged wins, and drop log inside `src/popup/popup.html`.
+- `manual-reset` single-clicks `[data-thp-btn="reset"]` to perform a full FFZ player reset (fresh token/edge session, DVR exit, live edge resync).
+- `popup-telemetry` renders live channel, node, latency, buffer, quality, hedged wins, drop log, and explicit startup error + retry button inside `src/popup/popup.html`.
 - `chaos-hedged-retry` rescues injected 15-second mid-stream CloudFront segment stalls in under 2 seconds with zero playback `waiting` stalls.
 - `auto-node-switch` automatically switches edge nodes under burst segment degradation and recovers playback.
 
 ## How to get to it (user POV)
 
-- Click the Reset Player / Switch Node button (`[data-thp-btn="reset"]`) in the player HUD.
+- Click the Reset Player button (`[data-thp-btn="reset"]`) in the player HUD.
 - Open the extension toolbar popup (`chrome-extension://<extensionId>/src/popup/popup.html`) and switch between **Обзор** and **Лог дропов**.
 
 ## Driving it with verify-cli

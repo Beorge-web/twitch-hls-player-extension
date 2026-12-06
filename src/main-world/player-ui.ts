@@ -17,7 +17,6 @@ export interface PlayerUiActions {
   onVolumeChange: (volume: number, muted: boolean) => void;
   onLatencyChange: (targetLatencySec: number) => void;
   onCompressorChange: (patch: Partial<CompressorSettings>) => void;
-  onSwitchNode: () => void;
   onResetPlayer: () => void;
   onClip: () => void;
   onSelectQuality: (index: number, preference?: QualityPreference) => void;
@@ -733,7 +732,6 @@ export class PlayerUi {
 
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
-  private resetClickTimer: ReturnType<typeof setTimeout> | null = null;
   private lastQualitiesKey = "";
   private activeQualityIndex = -1;
   private suppressNextClickToggle = false;
@@ -1122,26 +1120,16 @@ export class PlayerUi {
     });
     theaterBtn.setAttribute("data-thp-btn", "theater");
 
-    // 5. FFZ Reset Player / Edge Node Switch
+    // 5. FFZ Reset Player (instant single-click full reset & live edge resync)
     const resetBtn = this.makeBtn(
-      "Клик — сменить edge-ноду; Двойной клик — полный сброс плеера (FFZ Reset)",
+      "Сбросить плеер и синхронизироваться с эфиром (FFZ Reset)",
       SVG_RESET,
       () => {
         resetBtn.classList.remove("thp-spinning");
         void resetBtn.offsetWidth;
         resetBtn.classList.add("thp-spinning");
-        if (this.resetClickTimer !== null) {
-          clearTimeout(this.resetClickTimer);
-          this.resetClickTimer = null;
-          this.showToast("Полный сброс плеера...");
-          this.actions.onResetPlayer();
-          return;
-        }
-        this.resetClickTimer = setTimeout(() => {
-          this.resetClickTimer = null;
-          this.showToast("Переключение ноды...");
-          this.actions.onSwitchNode();
-        }, 260);
+        this.showToast("Сброс плеера...");
+        this.actions.onResetPlayer();
       }
     );
     resetBtn.setAttribute("data-thp-btn", "reset");
@@ -1403,10 +1391,6 @@ export class PlayerUi {
     if (this.toastTimer !== null) {
       clearTimeout(this.toastTimer);
       this.toastTimer = null;
-    }
-    if (this.resetClickTimer !== null) {
-      clearTimeout(this.resetClickTimer);
-      this.resetClickTimer = null;
     }
     if (this.keydownHandler) {
       window.removeEventListener("keydown", this.keydownHandler, true);

@@ -42,6 +42,9 @@ chrome.runtime.onMessage.addListener((message, sender) => {
 
     chrome.action.setBadgeText({ tabId, text: badgeText }).catch(() => {});
     chrome.action.setBadgeBackgroundColor({ tabId, color }).catch(() => {});
+  } else if (t.status === "error") {
+    chrome.action.setBadgeText({ tabId, text: "ERR" }).catch(() => {});
+    chrome.action.setBadgeBackgroundColor({ tabId, color: "#eb0400" }).catch(() => {});
   } else if (t.status === "disabled") {
     chrome.action.setBadgeText({ tabId, text: "OFF" }).catch(() => {});
     chrome.action.setBadgeBackgroundColor({ tabId, color: "#666670" }).catch(() => {});

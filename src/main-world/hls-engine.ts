@@ -84,6 +84,7 @@ export class HlsPlayerEngine {
   private dvrPlaylistCache: VodDvrPlaylistResult | null = null;
   private dvrActive = false;
   private pendingDvrStartSec: number | null = null;
+  private pendingLiveSnapOnPlay = false;
 
   private videoListeners: Array<() => void> = [];
   private lifecycleListeners: Array<() => void> = [];
@@ -233,9 +234,80 @@ export class HlsPlayerEngine {
   }
 
   public async resetPlayer(): Promise<boolean> {
-    if (!this.channel || !this.video) return false;
-    this.interceptor.invalidateToken(this.channel);
-    return this.switchNode("reset-player");
+    const abort = this.sessionAbort;
+    if (!this.channel || !this.video || !abort || this.isSwitchingNode || this.isSwitchingDvr) {
+      return false;
+    }
+
+    this.isSwitchingNode = true;
+    this.updateTelemetry({
+      status: "loading",
+      lastError: null,
+    });
+
+    try {
+      this.nodeHealth.reset(true);
+      this.interceptor.invalidateToken(this.channel);
+
+      const result = await this.usherClient.fetchMasterPlaylist(this.channel, {
+        avoidNodes: [],
+        forceFreshToken: true,
+        maxNodeProbes: 2,
+        waitForInterceptedMs: 0,
+        signal: abort.signal,
+      });
+
+      if (abort.signal.aborted || this.sessionAbort !== abort || !this.video) {
+        return false;
+      }
+
+      if (result.kind === "offline") {
+        this.callbacks.onPlaybackFrameReady?.();
+        this.updateTelemetry({ status: "offline", active: false });
+        this.callbacks.onOffline();
+        return false;
+      }
+
+      if (result.kind !== "live") {
+        this.callbacks.onPlaybackFrameReady?.();
+        this.pushLog("error", `Сброс плеера не удался: ${result.reason}`);
+        this.updateTelemetry({
+          status: this.hls ? "playing" : "error",
+          lastError: result.reason,
+        });
+        return false;
+      }
+
+      this.dvrActive = false;
+      this.pendingDvrStartSec = null;
+      this.dvrPlaylistCache = null;
+      this.isSwitchingDvr = false;
+      this.userPaused = false;
+      this.hadErrorWhileHidden = false;
+      this.video.playbackRate = 1.0;
+
+      if (result.node) {
+        this.nodeHealth.setCurrentNode(result.node);
+      }
+
+      this.telemetry.nodeSwitches += 1;
+      this.pushLog(
+        "node-switch",
+        `Сброс плеера → ${result.node ?? "edge"}`
+      );
+      this.callbacks.onBeforeStreamSwitch?.();
+      this.pendingLiveSnapOnPlay = true;
+      this.mountHlsInstance(result.masterUrl, result.manifestText, result.node);
+      this.updateTelemetry({
+        dvrActive: false,
+        dvrPositionSec: this.computeLiveDurationSec(),
+      });
+      return true;
+    } finally {
+      if (this.sessionAbort === abort) {
+        this.isSwitchingNode = false;
+      }
+    }
   }
 
   public async start(channel: string, video: HTMLVideoElement): Promise<boolean> {
@@ -293,14 +365,34 @@ export class HlsPlayerEngine {
     this.bindVideoEvents(video);
     this.bindLifecycleEvents();
 
-    const usherResult = await this.usherClient.fetchMasterPlaylist(this.channel, {
+    let usherResult = await this.usherClient.fetchMasterPlaylist(this.channel, {
       avoidNodes: this.nodeHealth.getBlacklistedNodes(),
-      waitForInterceptedMs: 280,
+      waitForInterceptedMs: 350,
       signal: abort.signal,
     });
 
     if (abort.signal.aborted || this.sessionAbort !== abort) {
       return false;
+    }
+
+    // One automatic soft retry on transient startup token/usher errors before falling back
+    if (usherResult.kind === "error") {
+      this.pushLog("watchdog", `Повтор подключения: ${usherResult.reason}`);
+      await waitAbortable(1200, abort.signal);
+      if (abort.signal.aborted || this.sessionAbort !== abort) {
+        return false;
+      }
+      this.interceptor.invalidateToken(this.channel);
+      usherResult = await this.usherClient.fetchMasterPlaylist(this.channel, {
+        avoidNodes: [],
+        forceFreshToken: false,
+        maxNodeProbes: 2,
+        waitForInterceptedMs: 600,
+        signal: abort.signal,
+      });
+      if (abort.signal.aborted || this.sessionAbort !== abort) {
+        return false;
+      }
     }
 
     if (usherResult.kind === "offline") {
@@ -315,6 +407,7 @@ export class HlsPlayerEngine {
     }
 
     if (usherResult.kind === "error") {
+      this.pushLog("error", `Ошибка запуска: ${usherResult.reason}`);
       this.updateTelemetry({
         status: "error",
         active: false,
@@ -577,6 +670,7 @@ export class HlsPlayerEngine {
     this.dvrPlaylistCache = null;
     this.dvrActive = false;
     this.pendingDvrStartSec = null;
+    this.pendingLiveSnapOnPlay = false;
     this.logs = [];
     this.telemetry = createEmptyTelemetry(null);
   }
@@ -630,8 +724,12 @@ export class HlsPlayerEngine {
           return false;
         }
         this.callbacks.onPlaybackFrameReady?.();
+        if (isFatal || !this.hls) {
+          this.pushLog("error", `Сбой переключения ноды: ${result.reason}`);
+        }
         this.updateTelemetry({
           status: !isFatal && this.hls ? "playing" : "error",
+          active: !isFatal && Boolean(this.hls),
           lastError: result.reason,
         });
         if (isFatal) {
@@ -1047,6 +1145,22 @@ export class HlsPlayerEngine {
       this.hasStartedPlaying = true;
       this.userPaused = false;
       this.hadErrorWhileHidden = false;
+      if (this.pendingLiveSnapOnPlay && this.hls && !this.dvrActive) {
+        this.pendingLiveSnapOnPlay = false;
+        const target = this.hls.liveSyncPosition;
+        if (
+          typeof target === "number" &&
+          Number.isFinite(target) &&
+          target > video.currentTime + 0.35
+        ) {
+          const bufEnd = this.getBufferedEndAt(video.currentTime);
+          const safeTarget =
+            bufEnd !== null ? Math.min(target, bufEnd - 0.4) : target;
+          if (safeTarget > video.currentTime + 0.25) {
+            video.currentTime = safeTarget;
+          }
+        }
+      }
       this.callbacks.onPlaybackFrameReady?.();
       if (!this.isSwitchingNode) {
         this.updateTelemetry({ status: "playing", lastError: null });
@@ -1380,6 +1494,19 @@ export class HlsPlayerEngine {
     return null;
   }
 
+  private getBufferedEndAt(timeSec: number): number | null {
+    if (!this.video) return null;
+    const { buffered } = this.video;
+    for (let i = 0; i < buffered.length; i++) {
+      const start = buffered.start(i);
+      const end = buffered.end(i);
+      if (timeSec >= start - 0.1 && timeSec <= end + 0.1) {
+        return end;
+      }
+    }
+    return null;
+  }
+
   private computeForwardBufferSec(): number {
     if (!this.video) return 0;
     const { buffered, currentTime } = this.video;
@@ -1467,4 +1594,22 @@ function formatOffsetShort(totalSec: number): string {
   const secs = s % 60;
   const pad = (n: number) => String(n).padStart(2, "0");
   return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+}
+
+function waitAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
