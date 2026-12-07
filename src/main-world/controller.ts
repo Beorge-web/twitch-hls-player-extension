@@ -383,6 +383,7 @@ export class MainWorldController {
         this.settings.enabled &&
         (!this.engine.getVideo()?.isConnected || !this.ui.getContainer()?.isConnected)
       ) {
+        this.engine.logDiagnostic("Контейнер плеера отсоединён DOM → переподключение");
         this.onRouteEvaluated(true);
       }
     };
@@ -403,6 +404,7 @@ export class MainWorldController {
         !this.containerWaitExhausted &&
         (!this.engine.getVideo()?.isConnected || !this.ui.getContainer()?.isConnected)
       ) {
+        this.engine.logDiagnostic("Контейнер плеера отсоединён DOM → переподключение");
         this.onRouteEvaluated(true);
       } else if (
         this.currentRoute.kind === "live-channel" &&

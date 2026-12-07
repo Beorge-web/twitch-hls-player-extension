@@ -104,4 +104,57 @@ describe("AudioCompressor (FFZ pipeline)", () => {
     comp.detach();
     expect(mockCtx.close).toHaveBeenCalledTimes(1);
   });
+
+  it("auto-resumes AudioContext if browser suspends it while video is actively playing", () => {
+    const destination = { name: "destination" };
+    const sourceNode = makeMockNode();
+    const compNode = {
+      ...makeMockNode(),
+      threshold: { value: -50 },
+      knee: { value: 40 },
+      ratio: { value: 12 },
+      attack: { value: 0 },
+      release: { value: 0.25 },
+      reduction: 0,
+    };
+    const gainNode = { ...makeMockNode(), gain: { value: 1 } };
+    const listeners = new Map<string, Set<() => void>>();
+    const mockCtx = {
+      state: "running",
+      destination,
+      resume: vi.fn(async () => {}),
+      close: vi.fn(async () => {}),
+      addEventListener: vi.fn((ev: string, fn: () => void) => {
+        if (!listeners.has(ev)) listeners.set(ev, new Set());
+        listeners.get(ev)!.add(fn);
+      }),
+      removeEventListener: vi.fn((ev: string, fn: () => void) => {
+        listeners.get(ev)?.delete(fn);
+      }),
+      createMediaElementSource: vi.fn(() => sourceNode),
+      createDynamicsCompressor: vi.fn(() => compNode),
+      createGain: vi.fn(() => gainNode),
+    };
+
+    const comp = new AudioCompressor({
+      createContext: () => mockCtx as unknown as AudioContext,
+    });
+    const fakeVideoState = { paused: false, muted: false };
+
+    comp.attach(fakeVideoState as unknown as HTMLVideoElement, {
+      ...FFZ_DEFAULT_COMPRESSOR,
+      enabled: true,
+    });
+    mockCtx.state = "suspended";
+    for (const fn of listeners.get("statechange") ?? []) fn();
+    expect(mockCtx.resume).toHaveBeenCalledTimes(1);
+
+    // Must not resume when user paused the video
+    fakeVideoState.paused = true;
+    for (const fn of listeners.get("statechange") ?? []) fn();
+    expect(mockCtx.resume).toHaveBeenCalledTimes(1);
+
+    comp.detach();
+    expect(mockCtx.removeEventListener).toHaveBeenCalledWith("statechange", expect.any(Function));
+  });
 });

@@ -18,7 +18,7 @@ Read [features/README.md](./features/README.md) first to pick the exact feature 
 
 ## Launch
 
-Build the extension and launch a disposable, isolated browser instance with a unique `--run-id`. Background timer throttling stays enabled by default so background-tab and sleep journeys match real browser behavior.
+Build the extension and launch a disposable, isolated browser instance with a unique `--run-id`. Background timer throttling stays enabled by default so background-tab and sleep journeys match real browser behavior, and `--mute-audio` is always enabled so live stream audio never plays through the user's speakers (while `<video>.muted`, `AudioContext`, and background playback stay fully active).
 
 ```bash
 node .agents/skills/verify-twitch-hls-player/scripts/verify-cli.mjs start --run-id <run-id> --build

@@ -167,3 +167,173 @@ export function evaluatePostWakeCheck(input: PostWakeCheckInput): PostWakeAction
 
   return { type: "none" };
 }
+
+export type HiddenFatalErrorAction =
+  | { type: "defer-until-visible" }
+  | { type: "recover-media" }
+  | { type: "background-reload" };
+
+export interface HiddenFatalErrorInput {
+  isFrozen: boolean;
+  userPaused: boolean;
+  hasEverPlayed: boolean;
+  errorType: "network" | "media" | "other";
+  canRecoverMedia: boolean;
+}
+
+/**
+ * Decides how to handle a fatal hls.js error while the tab is hidden or occluded
+ * (another tab active or another window covering Chrome).
+ *
+ * When the stream has already been playing and the tab is NOT frozen/user-paused,
+ * recovers immediately in the background so audio keeps playing without waiting
+ * for the user to switch back to the tab.
+ */
+export function evaluateHiddenFatalError(
+  input: HiddenFatalErrorInput
+): HiddenFatalErrorAction {
+  if (input.isFrozen || input.userPaused || !input.hasEverPlayed) {
+    return { type: "defer-until-visible" };
+  }
+  if (input.errorType === "media" && input.canRecoverMedia) {
+    return { type: "recover-media" };
+  }
+  return { type: "background-reload" };
+}
+
+export type BackgroundWatchdogAction =
+  | { type: "none" }
+  | { type: "reset-rate" }
+  | { type: "resume-play" }
+  | { type: "nudge-buffer"; targetTime: number }
+  | { type: "restart-load" }
+  | { type: "reload-stream" };
+
+export interface BackgroundWatchdogInput {
+  isHidden: boolean;
+  isFrozen: boolean;
+  userPaused: boolean;
+  dvrActive: boolean;
+  isSwitching: boolean;
+  hasEverPlayed: boolean;
+  videoPaused: boolean;
+  videoMuted: boolean;
+  videoVolume: number;
+  playbackRate: number;
+  readyState: number;
+  currentTime: number;
+  stuckDurationMs: number;
+  nextBufferedRangeStart: number | null;
+  alreadyTriedSoftRecover: boolean;
+  canAttemptResume: boolean;
+}
+
+/**
+ * Keeps live playback healthy while the tab is hidden or occluded:
+ * 1. Resets any elevated catch-up playbackRate back to 1.0x so forward buffer never drains to 0.
+ * 2. Auto-resumes an unexpectedly paused audible video (without fighting Chrome pausing muted video).
+ * 3. Detects silent MSE stalls/buffer holes and nudges, restarts load, or reloads in background.
+ */
+export function evaluateBackgroundWatchdog(
+  input: BackgroundWatchdogInput
+): BackgroundWatchdogAction {
+  if (
+    input.isFrozen ||
+    input.userPaused ||
+    input.dvrActive ||
+    input.isSwitching ||
+    !input.hasEverPlayed
+  ) {
+    return { type: "none" };
+  }
+
+  if (input.isHidden && Math.abs(input.playbackRate - 1.0) > 0.005) {
+    return { type: "reset-rate" };
+  }
+
+  const isAudible = !input.videoMuted && input.videoVolume > 0;
+
+  if (input.isHidden && input.videoPaused && isAudible && input.canAttemptResume) {
+    return { type: "resume-play" };
+  }
+
+  if (!input.videoPaused && (isAudible || !input.isHidden)) {
+    const isStuck =
+      (input.readyState < 3 && input.stuckDurationMs >= 7000) ||
+      input.stuckDurationMs >= 9000;
+
+    if (isStuck) {
+      if (!input.alreadyTriedSoftRecover) {
+        if (
+          input.nextBufferedRangeStart !== null &&
+          Number.isFinite(input.nextBufferedRangeStart) &&
+          input.nextBufferedRangeStart > input.currentTime &&
+          input.nextBufferedRangeStart - input.currentTime <= 4.0
+        ) {
+          return {
+            type: "nudge-buffer",
+            targetTime: Math.round((input.nextBufferedRangeStart + 0.05) * 100) / 100,
+          };
+        }
+        return { type: "restart-load" };
+      }
+      if (input.stuckDurationMs >= 14_000) {
+        return { type: "reload-stream" };
+      }
+    }
+  }
+
+  return { type: "none" };
+}
+
+export interface SafeLiveSeekInput {
+  currentTime: number;
+  targetTime: number;
+  bufferedEndAtTarget: number | null;
+  bufferedEndAtCurrent: number | null;
+  effectiveLatencySec: number;
+  inWakeGrace: boolean;
+}
+
+/**
+ * Ensures live-edge catch-up seeks do not cause visible rebuffering spinners
+ * right when returning to a tab or when the seek target is not yet buffered.
+ */
+export function resolveSafeLiveSeekTarget(input: SafeLiveSeekInput): number | null {
+  if (input.inWakeGrace) {
+    return null;
+  }
+
+  if (
+    input.bufferedEndAtTarget !== null &&
+    Number.isFinite(input.bufferedEndAtTarget) &&
+    input.bufferedEndAtTarget - input.targetTime >= 0.6
+  ) {
+    return input.targetTime;
+  }
+
+  if (input.effectiveLatencySec >= 18.0) {
+    return input.targetTime;
+  }
+
+  if (
+    input.bufferedEndAtCurrent !== null &&
+    Number.isFinite(input.bufferedEndAtCurrent) &&
+    input.bufferedEndAtCurrent > input.currentTime + 1.4
+  ) {
+    const clamped =
+      Math.round(Math.min(input.targetTime, input.bufferedEndAtCurrent - 0.8) * 100) / 100;
+    if (clamped > input.currentTime + 0.6) {
+      return clamped;
+    }
+  }
+
+  return null;
+}
+
+const RECOVERY_RETRY_DELAYS_MS = [2500, 4000, 7000, 11_000, 15_000] as const;
+
+export function computeRecoveryRetryDelayMs(attempt: number): number {
+  const idx = Math.max(0, Math.min(RECOVERY_RETRY_DELAYS_MS.length - 1, Math.floor(attempt)));
+  return RECOVERY_RETRY_DELAYS_MS[idx];
+}

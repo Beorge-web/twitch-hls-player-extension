@@ -437,6 +437,7 @@ async function cmdStart(flags) {
     "--autoplay-policy=no-user-gesture-required",
     "--no-first-run",
     "--no-default-browser-check",
+    "--mute-audio",
     "--disable-backgrounding-occluded-windows",
     ...(flags["disable-throttling"]
       ? ["--disable-background-timer-throttling", "--disable-renderer-backgrounding"]

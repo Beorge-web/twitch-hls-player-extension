@@ -29,6 +29,7 @@ export class AudioCompressor {
   private compressor: DynamicsCompressorNode | null = null;
   private gainNode: GainNode | null = null;
   private routedThroughCompressor = false;
+  private ctxStateChangeHandler: (() => void) | null = null;
 
   constructor(factory?: AudioCompressorFactory) {
     this.factory = factory ?? {
@@ -130,6 +131,14 @@ export class AudioCompressor {
       this.gainNode = null;
     }
     if (this.ctx) {
+      if (this.ctxStateChangeHandler && typeof this.ctx.removeEventListener === "function") {
+        try {
+          this.ctx.removeEventListener("statechange", this.ctxStateChangeHandler);
+        } catch {
+          // ignore
+        }
+      }
+      this.ctxStateChangeHandler = null;
       try {
         void this.ctx.close();
       } catch {
@@ -161,6 +170,21 @@ export class AudioCompressor {
       this.compressor = compressor;
       this.gainNode = gainNode;
       this.routedThroughCompressor = false;
+
+      if (typeof ctx.addEventListener === "function") {
+        this.ctxStateChangeHandler = () => {
+          const state = ctx.state as string;
+          if (
+            (state === "suspended" || state === "interrupted") &&
+            this.video &&
+            !this.video.paused &&
+            !this.video.muted
+          ) {
+            ctx.resume().catch(() => {});
+          }
+        };
+        ctx.addEventListener("statechange", this.ctxStateChangeHandler);
+      }
       return true;
     } catch {
       this.detach();

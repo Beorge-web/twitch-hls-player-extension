@@ -1,8 +1,12 @@
 import { describe, it, expect } from "vitest";
 import {
+  computeRecoveryRetryDelayMs,
+  evaluateBackgroundWatchdog,
+  evaluateHiddenFatalError,
   evaluatePostWakeCheck,
   evaluateWakeRecovery,
   isUserInitiatedPause,
+  resolveSafeLiveSeekTarget,
   shouldSuppressDegradation,
 } from "../src/core/visibility-recovery";
 
@@ -256,5 +260,246 @@ describe("evaluatePostWakeCheck", () => {
         videoPaused: true,
       })
     ).toEqual({ type: "play" });
+  });
+});
+
+describe("evaluateHiddenFatalError", () => {
+  it("recovers actively playing background stream on fatal network error instead of abandoning audio", () => {
+    expect(
+      evaluateHiddenFatalError({
+        isFrozen: false,
+        userPaused: false,
+        hasEverPlayed: true,
+        errorType: "network",
+        canRecoverMedia: true,
+      })
+    ).toEqual({ type: "background-reload" });
+  });
+
+  it("attempts in-place recoverMediaError first on hidden media error, then falls back to reload", () => {
+    expect(
+      evaluateHiddenFatalError({
+        isFrozen: false,
+        userPaused: false,
+        hasEverPlayed: true,
+        errorType: "media",
+        canRecoverMedia: true,
+      })
+    ).toEqual({ type: "recover-media" });
+
+    expect(
+      evaluateHiddenFatalError({
+        isFrozen: false,
+        userPaused: false,
+        hasEverPlayed: true,
+        errorType: "media",
+        canRecoverMedia: false,
+      })
+    ).toEqual({ type: "background-reload" });
+  });
+
+  it("defers recovery when tab is genuinely frozen, user-paused, or never started playing yet", () => {
+    expect(
+      evaluateHiddenFatalError({
+        isFrozen: true,
+        userPaused: false,
+        hasEverPlayed: true,
+        errorType: "network",
+        canRecoverMedia: true,
+      })
+    ).toEqual({ type: "defer-until-visible" });
+
+    expect(
+      evaluateHiddenFatalError({
+        isFrozen: false,
+        userPaused: true,
+        hasEverPlayed: true,
+        errorType: "network",
+        canRecoverMedia: true,
+      })
+    ).toEqual({ type: "defer-until-visible" });
+
+    expect(
+      evaluateHiddenFatalError({
+        isFrozen: false,
+        userPaused: false,
+        hasEverPlayed: false,
+        errorType: "network",
+        canRecoverMedia: true,
+      })
+    ).toEqual({ type: "defer-until-visible" });
+  });
+});
+
+describe("evaluateBackgroundWatchdog", () => {
+  const base = {
+    isHidden: true,
+    isFrozen: false,
+    userPaused: false,
+    dvrActive: false,
+    isSwitching: false,
+    hasEverPlayed: true,
+    videoPaused: false,
+    videoMuted: false,
+    videoVolume: 0.5,
+    playbackRate: 1.0,
+    readyState: 4,
+    currentTime: 50.0,
+    stuckDurationMs: 0,
+    nextBufferedRangeStart: null as number | null,
+    alreadyTriedSoftRecover: false,
+    canAttemptResume: true,
+  };
+
+  it("immediately resets elevated catch-up playbackRate (e.g. 1.06x) back to 1.0x when hidden", () => {
+    expect(
+      evaluateBackgroundWatchdog({
+        ...base,
+        playbackRate: 1.06,
+      })
+    ).toEqual({ type: "reset-rate" });
+  });
+
+  it("resumes unexpectedly paused audible video in a hidden tab, but does not fight Chrome pausing muted hidden video", () => {
+    expect(
+      evaluateBackgroundWatchdog({
+        ...base,
+        videoPaused: true,
+        videoMuted: false,
+        videoVolume: 0.4,
+      })
+    ).toEqual({ type: "resume-play" });
+
+    expect(
+      evaluateBackgroundWatchdog({
+        ...base,
+        videoPaused: true,
+        videoMuted: true,
+      })
+    ).toEqual({ type: "none" });
+  });
+
+  it("nudges past a small MSE buffer hole or restarts load when audible background playback stalls", () => {
+    expect(
+      evaluateBackgroundWatchdog({
+        ...base,
+        readyState: 2,
+        stuckDurationMs: 7500,
+        nextBufferedRangeStart: 51.2,
+      })
+    ).toEqual({ type: "nudge-buffer", targetTime: 51.25 });
+
+    expect(
+      evaluateBackgroundWatchdog({
+        ...base,
+        readyState: 2,
+        stuckDurationMs: 7500,
+        nextBufferedRangeStart: null,
+      })
+    ).toEqual({ type: "restart-load" });
+  });
+
+  it("escalates to background stream reload if soft recovery did not unstick playback", () => {
+    expect(
+      evaluateBackgroundWatchdog({
+        ...base,
+        readyState: 2,
+        stuckDurationMs: 14_500,
+        alreadyTriedSoftRecover: true,
+      })
+    ).toEqual({ type: "reload-stream" });
+  });
+
+  it("does nothing when user paused, frozen, or in DVR mode", () => {
+    expect(
+      evaluateBackgroundWatchdog({
+        ...base,
+        userPaused: true,
+        videoPaused: true,
+        playbackRate: 1.06,
+      })
+    ).toEqual({ type: "none" });
+
+    expect(
+      evaluateBackgroundWatchdog({
+        ...base,
+        isFrozen: true,
+        stuckDurationMs: 20_000,
+      })
+    ).toEqual({ type: "none" });
+  });
+});
+
+describe("resolveSafeLiveSeekTarget", () => {
+  it("suppresses abrupt hard-seek during post-wake grace window so tab return never rebuffers", () => {
+    expect(
+      resolveSafeLiveSeekTarget({
+        currentTime: 50,
+        targetTime: 56,
+        bufferedEndAtTarget: 57.5,
+        bufferedEndAtCurrent: 57.5,
+        effectiveLatencySec: 8.5,
+        inWakeGrace: true,
+      })
+    ).toBeNull();
+  });
+
+  it("allows instant seek when target is safely inside an existing buffered range", () => {
+    expect(
+      resolveSafeLiveSeekTarget({
+        currentTime: 50,
+        targetTime: 55,
+        bufferedEndAtTarget: 57.0,
+        bufferedEndAtCurrent: 57.0,
+        effectiveLatencySec: 8.5,
+        inWakeGrace: false,
+      })
+    ).toBe(55);
+  });
+
+  it("clamps seek inside current buffer or skips unbuffered seek to prevent spinner on moderate drift", () => {
+    expect(
+      resolveSafeLiveSeekTarget({
+        currentTime: 50,
+        targetTime: 58,
+        bufferedEndAtTarget: null,
+        bufferedEndAtCurrent: 54.0,
+        effectiveLatencySec: 9.0,
+        inWakeGrace: false,
+      })
+    ).toBe(53.2);
+
+    expect(
+      resolveSafeLiveSeekTarget({
+        currentTime: 50,
+        targetTime: 58,
+        bufferedEndAtTarget: null,
+        bufferedEndAtCurrent: 51.0,
+        effectiveLatencySec: 9.0,
+        inWakeGrace: false,
+      })
+    ).toBeNull();
+  });
+
+  it("still permits unbuffered live jump when lag is extreme (>= 18s)", () => {
+    expect(
+      resolveSafeLiveSeekTarget({
+        currentTime: 50,
+        targetTime: 72,
+        bufferedEndAtTarget: null,
+        bufferedEndAtCurrent: 52.0,
+        effectiveLatencySec: 22.0,
+        inWakeGrace: false,
+      })
+    ).toBe(72);
+  });
+});
+
+describe("computeRecoveryRetryDelayMs", () => {
+  it("backs off progressively and caps at 15s", () => {
+    expect(computeRecoveryRetryDelayMs(0)).toBe(2500);
+    expect(computeRecoveryRetryDelayMs(1)).toBe(4000);
+    expect(computeRecoveryRetryDelayMs(2)).toBe(7000);
+    expect(computeRecoveryRetryDelayMs(10)).toBe(15_000);
   });
 });
