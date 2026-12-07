@@ -269,116 +269,166 @@ async function main() {
     );
     await sleep(1500);
 
-    // CHECK 1: Verify Dedicated Worker timer + HLS transmuxer worker + Fetch worker are ALL active!
-    const workerTimerActive = await pageCdp.eval(`window.__THP_DEBUG__.isWorkerTimerActive()`);
-    const transmuxerWorkerActive = await pageCdp.eval(
-      `window.__THP_DEBUG__.isTransmuxerWorkerActive()`
-    );
-    const fetchWorkerActive = await pageCdp.eval(`window.__THP_DEBUG__.isFetchWorkerActive()`);
-    console.log(
-      `[check1] workerTimerActive=${workerTimerActive}, transmuxerWorkerActive=${transmuxerWorkerActive}, fetchWorkerActive=${fetchWorkerActive}`
-    );
-    assert(workerTimerActive === true, "WorkerTimerScheduler is not using a Dedicated Web Worker");
+    // CHECK 1: Verify Dedicated Worker MSE (MediaSourceHandle) + all Worker subsystems are active!
+    const workerState = await pageCdp.eval(`(() => {
+      const v = document.querySelector('video[data-thp-video="true"]');
+      return {
+        workerTimerActive: window.__THP_DEBUG__.isWorkerTimerActive(),
+        transmuxerWorkerActive: window.__THP_DEBUG__.isTransmuxerWorkerActive(),
+        fetchWorkerActive: window.__THP_DEBUG__.isFetchWorkerActive(),
+        workerMseActive: window.__THP_DEBUG__.isWorkerMseActive(),
+        srcObjectType: v?.srcObject ? Object.prototype.toString.call(v.srcObject) : null,
+      };
+    })()`);
+    console.log(`[check1] ${JSON.stringify(workerState)}`);
+    assert(workerState.workerTimerActive === true, "WorkerTimerScheduler is not using a Dedicated Web Worker");
+    assert(workerState.transmuxerWorkerActive === true, "hls.js transmuxer is NOT running in a Dedicated Web Worker");
+    assert(workerState.fetchWorkerActive === true, "Fetch transport is NOT running in a Dedicated Web Worker");
+    assert(workerState.workerMseActive === true, "Worker MSE engine is NOT active!");
     assert(
-      transmuxerWorkerActive === true,
-      "hls.js transmuxer is NOT running in a Dedicated Web Worker (fell back to main thread!)"
-    );
-    assert(
-      fetchWorkerActive === true,
-      "ResilientHlsLoader is NOT using the Dedicated Fetch Worker!"
+      workerState.srcObjectType === "[object MediaSourceHandle]",
+      `Expected video.srcObject === MediaSourceHandle, got ${workerState.srcObjectType}`
     );
 
-    // CHECK 2: Heavy background main-thread CPU load + DIAG2 2.2s main-thread stall burst while hidden!
-    console.log("[check2] Hiding tab under simulated 7TV/Twitch chat CPU load + 2.2s main-thread hiccup (20s)...");
+    // CHECK 2a: BRUTAL 6.0-SECOND COMPLETE MAIN-THREAD FREEZE while hidden!
+    // Main-thread MSE dies here (~2.5s buffer runs dry -> waiting -> audio stops).
+    // Worker MSE (MediaSourceHandle) MUST keep fetching, transmuxing, and appending straight through!
+    console.log("[check2a] Hiding tab and freezing main thread synchronously for 6.0s...");
+    await browserCdp.send("Target.activateTarget", { targetId: bgTabId });
+    await sleep(1000);
+    const freezeRes = await pageCdp.eval(`(async () => {
+      const v = document.querySelector('video[data-thp-video="true"]');
+      let waitingDuringFreeze = 0;
+      let emptiedDuringFreeze = 0;
+      const onW = () => { waitingDuringFreeze += 1; };
+      const onE = () => { emptiedDuringFreeze += 1; };
+      v.addEventListener("waiting", onW);
+      v.addEventListener("emptied", onE);
+      const getBufEnd = () => v.buffered.length ? +v.buffered.end(v.buffered.length - 1).toFixed(2) : 0;
+      const before = { ct: +v.currentTime.toFixed(2), bufEnd: getBufEnd(), rs: v.readyState };
+      const endAt = performance.now() + 6000;
+      while (performance.now() < endAt) {}
+      await new Promise((r) => setTimeout(r, 150));
+      v.removeEventListener("waiting", onW);
+      v.removeEventListener("emptied", onE);
+      const after = {
+        ct: +v.currentTime.toFixed(2),
+        bufEnd: getBufEnd(),
+        rs: v.readyState,
+        paused: v.paused,
+        w: v.videoWidth,
+        waitingDuringFreeze,
+        emptiedDuringFreeze,
+      };
+      return { before, after };
+    })()`);
+    const ctDeltaFreeze = freezeRes.after.ct - freezeRes.before.ct;
+    const bufEndDeltaFreeze = freezeRes.after.bufEnd - freezeRes.before.bufEnd;
+    console.log(
+      `[check2a] 6.0s complete main-thread freeze: ct ${freezeRes.before.ct} -> ${freezeRes.after.ct} (+${ctDeltaFreeze.toFixed(2)}s), bufEnd ${freezeRes.before.bufEnd} -> ${freezeRes.after.bufEnd} (+${bufEndDeltaFreeze.toFixed(2)}s), rs=${freezeRes.after.rs}, waiting=${freezeRes.after.waitingDuringFreeze}, emptied=${freezeRes.after.emptiedDuringFreeze}`
+    );
+    assert(ctDeltaFreeze >= 5.2, `Playback froze during 6s main-thread freeze (ct advanced only +${ctDeltaFreeze.toFixed(2)}s)`);
+    assert(bufEndDeltaFreeze >= 3.5, `Worker MSE did not keep appending segments during 6s main-thread freeze (bufEnd delta +${bufEndDeltaFreeze.toFixed(2)}s)`);
+    assert(freezeRes.after.rs >= 3 && !freezeRes.after.paused, `Unhealthy state after 6s freeze: ${JSON.stringify(freezeRes.after)}`);
+    assert(freezeRes.after.waitingDuringFreeze === 0, `Audio/video stalled (waiting=${freezeRes.after.waitingDuringFreeze}) during 6s freeze!`);
+    assert(freezeRes.after.emptiedDuringFreeze === 0, `Unexpected video.emptied during 6s freeze!`);
+    assert(freezeRes.after.w > 0, `videoWidth collapsed to 0 during 6s freeze!`);
+
+    // CHECK 2b: Untouched hidden Twitch tab (NO CDP attached!) while foreground tab simulates heavy X.com scrolling (18s)!
+    console.log("[check2b] Detaching CDP from hidden Twitch tab while foreground tab runs heavy scrolling/canvas load (18s)...");
     await pageCdp.eval(`(() => {
       const v = document.querySelector('video[data-thp-video="true"]');
-      if (v) v.playbackRate = 1.06; // verify it immediately resets to 1.0 on hide
-
-      // Track unexpected video 'emptied' events and zero-width black-screen states (DIAG2 regression)
+      if (v) v.playbackRate = 1.06;
       window.__EMPTIED_COUNT__ = 0;
-      window.__ZERO_WIDTH_SEEN__ = false;
+      window.__WAITING_COUNT__ = 0;
       v?.addEventListener("emptied", () => { window.__EMPTIED_COUNT__ += 1; });
-
-      // Track telemetry.updatedAt gaps (driven by Worker timer) vs main-thread load
-      window.__TELEM_GAPS__ = [];
-      let lastTelemTs = window.__THP_DEBUG__.getTelemetry().updatedAt;
-      let tickIdx = 0;
-      window.__BG_CPU_TIMER__ = setInterval(() => {
-        tickIdx += 1;
-        const cur = window.__THP_DEBUG__.getTelemetry().updatedAt;
-        if (cur !== lastTelemTs) {
-          window.__TELEM_GAPS__.push(cur - lastTelemTs);
-          lastTelemTs = cur;
-        }
-        // At +5s hidden (tick 20), inject a 2.2s main-thread hiccup reproducing DIAG2 ms=7019->9675!
-        const busyMs = tickIdx === 20 ? 2200 : 35;
-        const end = performance.now() + busyMs;
-        while (performance.now() < end) {}
-      }, 250);
+      v?.addEventListener("waiting", () => { if (document.hidden) window.__WAITING_COUNT__ += 1; });
+      window.__UNTOUCHED_START_CT__ = v ? v.currentTime : 0;
     })()`);
 
-    const beforeHide = await pageCdp.eval(`(() => {
-      const v = document.querySelector('video[data-thp-video="true"]');
-      const t = window.__THP_DEBUG__.getTelemetry();
-      return { ct: v.currentTime, stalls: t.realStalls };
-    })()`);
+    // Close pageCdp completely so DevTools/CDP does NOT wake up the hidden Twitch tab!
+    pageCdp.close();
+    pageCdp = null;
 
-    await browserCdp.send("Target.activateTarget", { targetId: bgTabId });
-
-    let maxRateWhileHidden = 1.0;
-    let anyPausedWhileHidden = false;
-    for (let i = 1; i <= 10; i++) {
-      await sleep(2000);
-      const st = await pageCdp.eval(`(() => {
-        const v = document.querySelector('video[data-thp-video="true"]');
-        const t = window.__THP_DEBUG__.getTelemetry();
-        return {
-          vis: document.visibilityState,
-          ct: Number(v.currentTime.toFixed(2)),
-          paused: v.paused,
-          rs: v.readyState,
-          rate: v.playbackRate,
-          buf: t.bufferSec,
-          stalls: t.realStalls,
-          logs: (t.recentLogs || []).map(l => l.message),
-        };
+    // Spin up heavy scrolling + canvas GPU load on the active foreground tab (simulating scrolling X.com)
+    const fgTargets = await listTargets(port);
+    const fgTarget = fgTargets.find((t) => t.id === bgTabId && t.webSocketDebuggerUrl);
+    let fgCdp = null;
+    if (fgTarget) {
+      fgCdp = new CdpClient(fgTarget.webSocketDebuggerUrl);
+      await fgCdp.connect();
+      await fgCdp.send("Runtime.enable");
+      await fgCdp.eval(`(() => {
+        document.body.style.height = "20000px";
+        const canvas = document.createElement("canvas");
+        canvas.width = 1280; canvas.height = 720;
+        canvas.style.position = "fixed"; canvas.style.inset = "0";
+        document.body.appendChild(canvas);
+        const ctx = canvas.getContext("2d");
+        let y = 0;
+        window.__FG_LOAD__ = setInterval(() => {
+          y = (y + 180) % 15000;
+          window.scrollTo(0, y);
+          for (let i = 0; i < 60; i++) {
+            ctx.fillStyle = "hsl(" + ((y + i * 11) % 360) + ",70%,50%)";
+            ctx.fillRect((i * 43) % 1200, (y + i * 29) % 680, 140, 90);
+          }
+          const busyEnd = performance.now() + 25;
+          while (performance.now() < busyEnd) {}
+        }, 50);
       })()`);
-      if (st.rate > maxRateWhileHidden) maxRateWhileHidden = st.rate;
-      if (st.paused) anyPausedWhileHidden = true;
-      if (i % 2 === 0) {
-        console.log(
-          `  hidden +${i * 2}s: ct=${st.ct} paused=${st.paused} rs=${st.rs} rate=${st.rate} buf=${st.buf}s stalls=${st.stalls}`
-        );
-      }
     }
 
+    await sleep(18_000);
+
+    if (fgCdp) {
+      await fgCdp.eval(`clearInterval(window.__FG_LOAD__)`).catch(() => {});
+      fgCdp.close();
+      fgCdp = null;
+    }
+
+    // Re-attach CDP to hidden Twitch tab ONLY AFTER the 18s untouched period
+    const targetsAfterFg = await listTargets(port);
+    const pageAfterFg = targetsAfterFg.find((t) => t.id === page.id && t.webSocketDebuggerUrl);
+    pageCdp = new CdpClient(pageAfterFg.webSocketDebuggerUrl);
+    await pageCdp.connect();
+    await pageCdp.send("Page.enable");
+    await pageCdp.send("Runtime.enable");
+    await pageCdp.send("Console.enable");
+
     const afterCpuBg = await pageCdp.eval(`(() => {
-      clearInterval(window.__BG_CPU_TIMER__);
       const v = document.querySelector('video[data-thp-video="true"]');
       const t = window.__THP_DEBUG__.getTelemetry();
-      const sleepLogs = (t.recentLogs || []).filter(l => l.message.includes("Главный поток спал"));
+      let buf = 0;
+      if (v) {
+        for (let i = 0; i < v.buffered.length; i++) {
+          const s = v.buffered.start(i), e = v.buffered.end(i);
+          if (v.currentTime >= s - 0.1 && v.currentTime <= e + 0.1) buf = +(e - v.currentTime).toFixed(2);
+        }
+      }
       return {
+        startCt: window.__UNTOUCHED_START_CT__ || 0,
         ct: v.currentTime,
         paused: v.paused,
         rs: v.readyState,
+        rate: v.playbackRate,
         w: v.videoWidth,
-        buf: t.bufferSec,
-        stalls: t.realStalls,
+        buf,
         emptiedCount: window.__EMPTIED_COUNT__ || 0,
-        sleepLogs,
+        waitingCount: window.__WAITING_COUNT__ || 0,
       };
     })()`);
 
-    const playedDelta = afterCpuBg.ct - beforeHide.ct;
+    const playedDelta = afterCpuBg.ct - afterCpuBg.startCt;
     console.log(
-      `[check2] 20s hidden under CPU load + 2.2s hiccup: played=${playedDelta.toFixed(2)}s, maxRate=${maxRateWhileHidden}, anyPaused=${anyPausedWhileHidden}, emptied=${afterCpuBg.emptiedCount}, w=${afterCpuBg.w}, sleepLogs=${afterCpuBg.sleepLogs.length}, buf=${afterCpuBg.buf}s`
+      `[check2b] 18s untouched hidden under heavy fg scroll/GPU load: played=${playedDelta.toFixed(2)}s, rate=${afterCpuBg.rate}, paused=${afterCpuBg.paused}, rs=${afterCpuBg.rs}, buf=${afterCpuBg.buf}s, waiting=${afterCpuBg.waitingCount}, emptied=${afterCpuBg.emptiedCount}, w=${afterCpuBg.w}`
     );
-    assert(maxRateWhileHidden <= 1.01, `playbackRate did not reset to 1.0 while hidden (got ${maxRateWhileHidden})`);
-    assert(!anyPausedWhileHidden, "Video unexpectedly paused while hidden");
-    assert(afterCpuBg.emptiedCount === 0, `Unexpected video.emptied (${afterCpuBg.emptiedCount}) during background playback (black-screen regression!)`);
-    assert(afterCpuBg.w > 0, `videoWidth collapsed to 0 during background playback (black-screen regression!)`);
-    assert(playedDelta >= 17, `Background playback stalled under CPU load (advanced only ${playedDelta.toFixed(2)}s / 20s)`);
-    assert(afterCpuBg.sleepLogs.length === 0, `Main-thread timer sleep detected: ${JSON.stringify(afterCpuBg.sleepLogs)}`);
+    assert(afterCpuBg.rate <= 1.01, `playbackRate did not reset to 1.0 while hidden (got ${afterCpuBg.rate})`);
+    assert(!afterCpuBg.paused, "Video unexpectedly paused while hidden");
+    assert(afterCpuBg.emptiedCount === 0, `Unexpected video.emptied (${afterCpuBg.emptiedCount}) during untouched background playback`);
+    assert(afterCpuBg.waitingCount === 0, `Background stall (waiting=${afterCpuBg.waitingCount}) during untouched heavy foreground scroll`);
+    assert(afterCpuBg.w > 0, `videoWidth collapsed to 0 during background playback`);
+    assert(playedDelta >= 15.5, `Background playback stalled during untouched period (advanced only ${playedDelta.toFixed(2)}s / 18s)`);
 
     // CHECK 3: Hidden 15s segment stall rescue + hidden 403 playlist expiry recovery (while STILL hidden!)
     console.log("[check3] Injecting 15s segment stall + playlist 403 expiration while hidden...");

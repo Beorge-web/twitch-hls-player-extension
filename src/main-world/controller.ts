@@ -614,7 +614,8 @@ export class MainWorldController {
         this.applyLocalSettingsPatch({ targetLatencySec: sec }),
       isWorkerTimerActive: () => isWorkerTimerActive(),
       isTransmuxerWorkerActive: () => this.engine.isTransmuxerWorkerActive(),
-      isFetchWorkerActive: () => isFetchWorkerActive(),
+      isFetchWorkerActive: () => isFetchWorkerActive() || this.engine.isWorkerMseActive(),
+      isWorkerMseActive: () => this.engine.isWorkerMseActive(),
     };
   }
 

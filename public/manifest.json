@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Twitch Resilient HLS Player",
-  "version": "1.0.12",
+  "version": "1.0.13",
   "description": "Replaces Twitch live video engine with hls.js + byte-level stall watchdog, hedged retries, and auto edge node switching (2-5s latency).",
   "permissions": ["storage"],
   "host_permissions": [

@@ -44,6 +44,11 @@ export interface MinimalWorker {
 export type WorkerFactory = () => MinimalWorker | null;
 
 function createDefaultBlobWorker(): MinimalWorker | null {
+  // Inside a Dedicated Web Worker, native setTimeout/setInterval are already unthrottled —
+  // never spawn a nested timer worker.
+  if (typeof window === "undefined") {
+    return null;
+  }
   if (
     typeof Worker !== "function" ||
     typeof Blob !== "function" ||

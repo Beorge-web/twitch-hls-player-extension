@@ -1,10 +1,12 @@
 import { defineConfig, type Plugin } from "vite";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-const entry = process.env.EXT_ENTRY || "background";
+const entry = process.argv.includes("--mode") ? process.env.EXT_ENTRY || "background" : process.env.EXT_ENTRY || "background";
 
 const entryMap: Record<string, string> = {
   background: resolve(__dirname, "src/background/index.ts"),
+  worker: resolve(__dirname, "src/worker/hls-mse-worker.ts"),
   main: resolve(__dirname, "src/main-world/index.ts"),
   content: resolve(__dirname, "src/content/index.ts"),
   popup: resolve(__dirname, "src/popup/popup.ts"),
@@ -42,8 +44,29 @@ function hlsWorkerTimersPlugin(): Plugin {
   };
 }
 
+function workerMseBundleVirtualPlugin(): Plugin {
+  const virtualId = "virtual:thp-hls-mse-worker";
+  const resolvedId = "\0" + virtualId;
+  return {
+    name: "thp-worker-mse-virtual",
+    resolveId(id) {
+      if (id === virtualId) return resolvedId;
+      return null;
+    },
+    load(id) {
+      if (id !== resolvedId) return null;
+      const bundlePath = resolve(__dirname, "dist/assets/worker.js");
+      if (!existsSync(bundlePath)) {
+        return "export default '';";
+      }
+      const code = readFileSync(bundlePath, "utf8");
+      return `export default ${JSON.stringify(code)};`;
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [hlsWorkerTimersPlugin()],
+  plugins: [hlsWorkerTimersPlugin(), workerMseBundleVirtualPlugin()],
   build: {
     outDir: "dist",
     emptyOutDir: entry === "background",

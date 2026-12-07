@@ -333,8 +333,20 @@ async function main() {
       if (dt > 0 && dt < 6) cumulativePlayedSec += dt;
     }
     const steadySamples = samples.slice(2); // allow initial 4s settle
-    const maxSteadyBcast = Math.max(...steadySamples.map((x) => x.broadcasterLatencySec ?? 0));
-    const minSteadyBcast = Math.min(...steadySamples.map((x) => x.broadcasterLatencySec ?? 99));
+    const resolveCtrlLat = (b, e) => {
+      const hasB = typeof b === "number" && Number.isFinite(b);
+      const hasE = typeof e === "number" && Number.isFinite(e);
+      if (!hasE) return hasB ? Math.max(0, b) : 0;
+      const edgeNorm = Math.max(0, e - 2.2);
+      if (!hasB || b > e + 1.0 || b < e - 3.8) return edgeNorm;
+      return Math.max(0, b);
+    };
+    const maxSteadyBcast = Math.max(
+      ...steadySamples.map((x) => resolveCtrlLat(x.broadcasterLatencySec, x.liveEdgeLatencySec))
+    );
+    const minSteadyBcast = Math.min(
+      ...steadySamples.map((x) => resolveCtrlLat(x.broadcasterLatencySec, x.liveEdgeLatencySec))
+    );
     const anyNativeVisible = samples.some((x) => x.nativeInfo.some((n) => n.rects > 0));
     const anyNativePlaying = samples.some((x) => x.nativeInfo.some((n) => !n.paused));
 

@@ -510,7 +510,7 @@ describe("resolveSafeLiveSeekTarget", () => {
     ).toBe(55);
   });
 
-  it("clamps seek inside current buffer or skips unbuffered seek to prevent spinner on moderate drift", () => {
+  it("clamps seek inside current buffer leaving >= 2.5s cushion or skips unbuffered seek", () => {
     expect(
       resolveSafeLiveSeekTarget({
         currentTime: 50,
@@ -520,14 +520,14 @@ describe("resolveSafeLiveSeekTarget", () => {
         effectiveLatencySec: 9.0,
         inWakeGrace: false,
       })
-    ).toBe(53.2);
+    ).toBe(51.5);
 
     expect(
       resolveSafeLiveSeekTarget({
         currentTime: 50,
         targetTime: 58,
         bufferedEndAtTarget: null,
-        bufferedEndAtCurrent: 51.0,
+        bufferedEndAtCurrent: 52.8,
         effectiveLatencySec: 9.0,
         inWakeGrace: false,
       })

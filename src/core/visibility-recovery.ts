@@ -352,10 +352,11 @@ export function resolveSafeLiveSeekTarget(input: SafeLiveSeekInput): number | nu
   if (
     input.bufferedEndAtCurrent !== null &&
     Number.isFinite(input.bufferedEndAtCurrent) &&
-    input.bufferedEndAtCurrent > input.currentTime + 1.4
+    input.bufferedEndAtCurrent > input.currentTime + 3.2
   ) {
+    // Never slash forward buffer below 2.5s when seeking inside current buffer!
     const clamped =
-      Math.round(Math.min(input.targetTime, input.bufferedEndAtCurrent - 0.8) * 100) / 100;
+      Math.round(Math.min(input.targetTime, input.bufferedEndAtCurrent - 2.5) * 100) / 100;
     if (clamped > input.currentTime + 0.6) {
       return clamped;
     }
