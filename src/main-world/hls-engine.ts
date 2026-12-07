@@ -1,4 +1,5 @@
 import Hls, { Events, ErrorTypes, type ErrorData, type Level } from "hls.js";
+import hlsWorkerCode from "hls.js/dist/hls.worker.js?raw";
 import {
   computeLatencyConfig,
   evaluateLatencyGuard,
@@ -7,6 +8,12 @@ import {
 } from "../core/latency";
 import { NodeHealthTracker } from "../core/node-health";
 import { createResilientLoaderClass } from "../core/resilient-hls-loader";
+import {
+  workerClearInterval,
+  workerClearTimeout,
+  workerSetInterval,
+  workerSetTimeout,
+} from "../core/worker-timer";
 import {
   computeRecoveryRetryDelayMs,
   evaluateBackgroundWatchdog,
@@ -48,6 +55,28 @@ export interface HlsEngineCallbacks {
   onPlaybackFrameReady?: () => void;
 }
 
+let cachedHlsTransmuxerWorkerUrl: string | null = null;
+
+function getHlsTransmuxerWorkerUrl(): string | undefined {
+  if (cachedHlsTransmuxerWorkerUrl) return cachedHlsTransmuxerWorkerUrl;
+  if (
+    typeof Blob !== "function" ||
+    typeof URL === "undefined" ||
+    typeof URL.createObjectURL !== "function" ||
+    typeof hlsWorkerCode !== "string" ||
+    hlsWorkerCode.length < 100
+  ) {
+    return undefined;
+  }
+  try {
+    const blob = new Blob([hlsWorkerCode], { type: "application/javascript" });
+    cachedHlsTransmuxerWorkerUrl = URL.createObjectURL(blob);
+    return cachedHlsTransmuxerWorkerUrl;
+  } catch {
+    return undefined;
+  }
+}
+
 export class HlsPlayerEngine {
   private readonly interceptor: TwitchInterceptor;
   private readonly usherClient: UsherClient;
@@ -64,8 +93,8 @@ export class HlsPlayerEngine {
 
   private prefetchedManifest = new Map<string, string>();
   private sessionAbort: AbortController | null = null;
-  private guardTimer: ReturnType<typeof setInterval> | null = null;
-  private telemetryTimer: ReturnType<typeof setInterval> | null = null;
+  private guardTimer: number | null = null;
+  private telemetryTimer: number | null = null;
 
   private isSwitchingNode = false;
   private isSwitchingDvr = false;
@@ -81,8 +110,8 @@ export class HlsPlayerEngine {
   private hiddenSinceMs: number | null = null;
   private lastWakeAtMs = 0;
   private hadErrorWhileHidden = false;
-  private postWakeTimer: ReturnType<typeof setTimeout> | null = null;
-  private recoveryRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private postWakeTimer: number | null = null;
+  private recoveryRetryTimer: number | null = null;
   private recoveryRetryAttempt = 0;
   private lastObservedPlayheadSec = 0;
   private lastPlayheadAdvanceAtMs = 0;
@@ -151,6 +180,17 @@ export class HlsPlayerEngine {
 
   public getVideo(): HTMLVideoElement | null {
     return this.video;
+  }
+
+  public isTransmuxerWorkerActive(): boolean {
+    const sc = (
+      this.hls as unknown as {
+        streamController?: {
+          transmuxer?: { workerContext?: { worker?: Worker } | null } | null;
+        } | null;
+      } | null
+    )?.streamController;
+    return Boolean(sc?.transmuxer?.workerContext?.worker);
   }
 
   public updateSettings(next: ExtensionSettings): void {
@@ -1047,9 +1087,11 @@ export class HlsPlayerEngine {
       },
     });
 
+    const workerPath = getHlsTransmuxerWorkerUrl();
     const hls = new Hls({
       loader: ResilientLoaderClass,
-      enableWorker: true,
+      enableWorker: Boolean(workerPath),
+      ...(workerPath ? { workerPath } : {}),
       lowLatencyMode: false,
       startPosition: isDvr && typeof mountOpts.startPosition === "number" ? mountOpts.startPosition : -1,
       liveSyncDuration: isDvr ? undefined : this.latencyConfig.liveSyncDuration,
@@ -1419,14 +1461,14 @@ export class HlsPlayerEngine {
 
   private clearPostWakeTimer(): void {
     if (this.postWakeTimer !== null) {
-      clearTimeout(this.postWakeTimer);
+      workerClearTimeout(this.postWakeTimer);
       this.postWakeTimer = null;
     }
   }
 
   private clearRecoveryRetry(): void {
     if (this.recoveryRetryTimer !== null) {
-      clearTimeout(this.recoveryRetryTimer);
+      workerClearTimeout(this.recoveryRetryTimer);
       this.recoveryRetryTimer = null;
     }
     this.recoveryRetryAttempt = 0;
@@ -1440,7 +1482,7 @@ export class HlsPlayerEngine {
     const delayMs = computeRecoveryRetryDelayMs(this.recoveryRetryAttempt);
     this.recoveryRetryAttempt += 1;
 
-    this.recoveryRetryTimer = setTimeout(() => {
+    this.recoveryRetryTimer = workerSetTimeout(() => {
       this.recoveryRetryTimer = null;
       if (!this.sessionAbort || this.isStopping || this.isFrozen || this.userPaused) return;
       if (this.isSwitchingNode) return;
@@ -1593,7 +1635,7 @@ export class HlsPlayerEngine {
 
     const timeBeforeSec = this.video.currentTime;
 
-    this.postWakeTimer = setTimeout(() => {
+    this.postWakeTimer = workerSetTimeout(() => {
       this.postWakeTimer = null;
       if (!this.video || !this.hls || !this.sessionAbort) return;
 
@@ -1626,22 +1668,22 @@ export class HlsPlayerEngine {
   private startLoops(): void {
     this.stopLoops();
 
-    this.guardTimer = setInterval(() => {
+    this.guardTimer = workerSetInterval(() => {
       this.tickLatencyGuard();
     }, 800);
 
-    this.telemetryTimer = setInterval(() => {
+    this.telemetryTimer = workerSetInterval(() => {
       this.refreshAndEmitTelemetry();
     }, 500);
   }
 
   private stopLoops(): void {
     if (this.guardTimer !== null) {
-      clearInterval(this.guardTimer);
+      workerClearInterval(this.guardTimer);
       this.guardTimer = null;
     }
     if (this.telemetryTimer !== null) {
-      clearInterval(this.telemetryTimer);
+      workerClearInterval(this.telemetryTimer);
       this.telemetryTimer = null;
     }
   }

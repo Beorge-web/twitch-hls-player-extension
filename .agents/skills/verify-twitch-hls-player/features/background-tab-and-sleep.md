@@ -38,6 +38,7 @@ Preconditions:
   2. `tab-hide --freeze`, wait 10 seconds, `tab-show --unfreeze`, wait 3 seconds, `save-state --name after-user-pause-freeze`.
   Verify `video.paused: true` (manual pause was not overridden).
 - **Background-opened channel.** Run `open-bg --url https://www.twitch.tv/<channel>`, wait 8 seconds, then `activate-tab --target-id <returnedTargetId>`, wait 4 seconds, and run `state --target-id <returnedTargetId>`. Verify `telemetry.status: "playing"`, `video.paused: false`, and `video.readyState >= 3`.
+- **Automated background CPU-load & fault-injection suite (`npm run verify:bg`).** Run `npm run verify:bg` to prove in real Chrome (silent `--mute-audio`, real throttling & window occlusion enabled) that both the Dedicated Worker timer (`isWorkerTimerActive: true`) and `hls.worker.js` transmuxer (`isTransmuxerWorkerActive: true`) stay active, playback advances smoothly under simulated heavy 7TV/Twitch chat main-thread CPU load with zero `Главный поток спал` gaps, hidden 15s segment stalls are rescued by hedged retries, hidden playlist 403 expiration auto-recovers in the background, and returning to the tab yields instant HUD mousemove response and 60fps frames.
 
 ## Gotchas
 
