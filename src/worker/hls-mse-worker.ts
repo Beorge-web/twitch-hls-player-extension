@@ -233,7 +233,6 @@ function handleInit(payload: WorkerInitPayload): void {
     segmentHardTimeoutMs: 5000,
     playlistHardTimeoutMs: 3500,
     fetchFn: workerFetch,
-    shouldUseWorkerFetch: () => false,
     consumePrefetchedManifest: (url) => {
       const cached = prefetchedManifest.get(url);
       if (cached !== undefined) {

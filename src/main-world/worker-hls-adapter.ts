@@ -6,7 +6,6 @@ import type {
   StallTriggerEvent,
 } from "../core/resilient-hls-loader";
 import type { MediaSyncSnapshot } from "../core/worker-media-proxy";
-import { workerClearInterval, workerSetInterval } from "../core/worker-timer";
 import type {
   SerializedLevel,
   WorkerHlsConfigPatch,
@@ -102,7 +101,7 @@ export class WorkerHlsAdapter {
   private readonly callbacks: WorkerHlsAdapterCallbacks;
   private worker: Worker | null = null;
   private workerBlobUrl: string | null = null;
-  private syncTimer: number | null = null;
+  private syncTimer: ReturnType<typeof setInterval> | null = null;
   private videoOffs: Array<() => void> = [];
   private proxyFetchAborts = new Map<number, AbortController>();
   private lastFetchProxyFlag = false;
@@ -149,7 +148,7 @@ export class WorkerHlsAdapter {
     };
     worker.postMessage({ op: "init", payload: fullPayload });
 
-    this.syncTimer = workerSetInterval(() => {
+    this.syncTimer = globalThis.setInterval(() => {
       if (this.destroyed || !this.worker) return;
       this.pushSyncNow();
       const nextProxyFlag = this.callbacks.hasTestFetchHook();
@@ -204,7 +203,7 @@ export class WorkerHlsAdapter {
     this.destroyed = true;
 
     if (this.syncTimer !== null) {
-      workerClearInterval(this.syncTimer);
+      globalThis.clearInterval(this.syncTimer);
       this.syncTimer = null;
     }
 

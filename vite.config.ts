@@ -16,34 +16,6 @@ if (!entryMap[entry]) {
   throw new Error(`Unknown EXT_ENTRY: ${entry}`);
 }
 
-/**
- * Rewrites hls.js's main-thread `self.setTimeout/setInterval` calls to our
- * Dedicated Web Worker timer so Chromium's 1% background CPU budget throttling
- * (triggered by Twitch chat + 7TV in hidden tabs) never starves playlist polling
- * or fragment loading. Does NOT touch Twitch's own `window.setTimeout`.
- */
-function hlsWorkerTimersPlugin(): Plugin {
-  const workerTimerModule = resolve(__dirname, "src/core/worker-timer.ts").replace(/\\/g, "/");
-  return {
-    name: "thp-hls-worker-timers",
-    transform(code, id) {
-      if (entry !== "main") return null;
-      const normalized = id.replace(/\\/g, "/");
-      if (!normalized.includes("/node_modules/hls.js/dist/hls.mjs")) return null;
-      if (!code.includes("self.setTimeout") && !code.includes("self.setInterval")) {
-        return null;
-      }
-      const preamble = `import { workerSetTimeout as __thpWSetTimeout, workerClearTimeout as __thpWClearTimeout, workerSetInterval as __thpWSetInterval, workerClearInterval as __thpWClearInterval } from ${JSON.stringify(workerTimerModule)};\n`;
-      const transformed = code
-        .replace(/\bself\.setTimeout\b/g, "__thpWSetTimeout")
-        .replace(/\bself\.clearTimeout\b/g, "__thpWClearTimeout")
-        .replace(/\bself\.setInterval\b/g, "__thpWSetInterval")
-        .replace(/\bself\.clearInterval\b/g, "__thpWClearInterval");
-      return { code: preamble + transformed, map: null };
-    },
-  };
-}
-
 function workerMseBundleVirtualPlugin(): Plugin {
   const virtualId = "virtual:thp-hls-mse-worker";
   const resolvedId = "\0" + virtualId;
@@ -66,7 +38,7 @@ function workerMseBundleVirtualPlugin(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [hlsWorkerTimersPlugin(), workerMseBundleVirtualPlugin()],
+  plugins: [workerMseBundleVirtualPlugin()],
   build: {
     outDir: "dist",
     emptyOutDir: entry === "background",

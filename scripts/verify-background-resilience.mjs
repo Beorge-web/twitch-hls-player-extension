@@ -237,7 +237,7 @@ async function main() {
           const v = document.querySelector('video[data-thp-video="true"]');
           return {
             vis: document.visibilityState,
-            workerTimer: window.__THP_DEBUG__?.isWorkerTimerActive?.(),
+            workerMse: window.__THP_DEBUG__?.isWorkerMseActive?.(),
             status: t?.status,
             lastError: t?.lastError,
             ct: v?.currentTime,
@@ -269,21 +269,15 @@ async function main() {
     );
     await sleep(1500);
 
-    // CHECK 1: Verify Dedicated Worker MSE (MediaSourceHandle) + all Worker subsystems are active!
+    // CHECK 1: Verify Dedicated Worker MSE (MediaSourceHandle) is active!
     const workerState = await pageCdp.eval(`(() => {
       const v = document.querySelector('video[data-thp-video="true"]');
       return {
-        workerTimerActive: window.__THP_DEBUG__.isWorkerTimerActive(),
-        transmuxerWorkerActive: window.__THP_DEBUG__.isTransmuxerWorkerActive(),
-        fetchWorkerActive: window.__THP_DEBUG__.isFetchWorkerActive(),
         workerMseActive: window.__THP_DEBUG__.isWorkerMseActive(),
         srcObjectType: v?.srcObject ? Object.prototype.toString.call(v.srcObject) : null,
       };
     })()`);
     console.log(`[check1] ${JSON.stringify(workerState)}`);
-    assert(workerState.workerTimerActive === true, "WorkerTimerScheduler is not using a Dedicated Web Worker");
-    assert(workerState.transmuxerWorkerActive === true, "hls.js transmuxer is NOT running in a Dedicated Web Worker");
-    assert(workerState.fetchWorkerActive === true, "Fetch transport is NOT running in a Dedicated Web Worker");
     assert(workerState.workerMseActive === true, "Worker MSE engine is NOT active!");
     assert(
       workerState.srcObjectType === "[object MediaSourceHandle]",

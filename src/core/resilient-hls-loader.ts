@@ -6,11 +6,6 @@ import type {
   LoaderContext,
   LoaderStats,
 } from "hls.js";
-import { workerClearTimeout, workerSetTimeout } from "./worker-timer";
-import {
-  getDefaultWorkerFetchTransport,
-  type WorkerFetchTransport,
-} from "./worker-fetch";
 
 export type ResourceKind = "playlist" | "segment" | "other";
 
@@ -54,10 +49,6 @@ export interface ResilientLoaderRuntimeOptions {
   playlistHardTimeoutMs?: number;
   /** Custom fetch implementation (defaults to globalThis.fetch; injectable for tests/chaos) */
   fetchFn?: typeof fetch;
-  /** Optional dynamic predicate enabling Dedicated Worker fetch offloading when true */
-  shouldUseWorkerFetch?: () => boolean;
-  /** Optional custom WorkerFetchTransport instance (defaults to shared singleton) */
-  workerFetchTransport?: WorkerFetchTransport;
   /** Optional pre-fetched manifest cache to avoid duplicate usher round-trip on node switch */
   consumePrefetchedManifest?: (url: string) => string | null;
   /** Telemetry callbacks */
@@ -72,7 +63,7 @@ interface AttemptHandle {
   index: number;
   controller: AbortController;
   reader: ReadableStreamDefaultReader<Uint8Array> | null;
-  watchdogTimer: number | null;
+  watchdogTimer: ReturnType<typeof setTimeout> | null;
   stalled: boolean;
   aborted: boolean;
   finished: boolean;
@@ -157,8 +148,7 @@ export class ResilientHlsLoader implements Loader<LoaderContext> {
   private readonly now: () => number;
   private callbacks: LoaderCallbacks<LoaderContext> | null = null;
   private activeAttempts = new Set<AttemptHandle>();
-  private abortWorkerLoad: (() => void) | null = null;
-  private hardTimeoutTimer: number | null = null;
+  private hardTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
   private settled = false;
   private winningHeaders: Headers | null = null;
 
@@ -184,7 +174,7 @@ export class ResilientHlsLoader implements Loader<LoaderContext> {
     callbacks: LoaderCallbacks<LoaderContext>
   ): void {
     // Clean up any prior load if loader instance is reused by hls.js
-    if (!this.settled && (this.activeAttempts.size > 0 || this.abortWorkerLoad !== null)) {
+    if (!this.settled && this.activeAttempts.size > 0) {
       this.cleanupAll();
     }
 
@@ -290,7 +280,7 @@ export class ResilientHlsLoader implements Loader<LoaderContext> {
 
     const startMainThreadLoad = () => {
       if (this.settled) return;
-      this.hardTimeoutTimer = workerSetTimeout(() => finishTimeout(hardTimeoutMs), hardTimeoutMs);
+      this.hardTimeoutTimer = globalThis.setTimeout(() => finishTimeout(hardTimeoutMs), hardTimeoutMs);
       launchAttempt();
     };
 
@@ -323,7 +313,7 @@ export class ResilientHlsLoader implements Loader<LoaderContext> {
           if (attempt.aborted) return;
           attempt.aborted = true;
           if (attempt.watchdogTimer !== null) {
-            workerClearTimeout(attempt.watchdogTimer);
+            globalThis.clearTimeout(attempt.watchdogTimer);
             attempt.watchdogTimer = null;
           }
           if (attempt.reader) {
@@ -343,12 +333,12 @@ export class ResilientHlsLoader implements Loader<LoaderContext> {
 
       const armWatchdog = (phase: "ttfb" | "stream") => {
         if (attempt.watchdogTimer !== null) {
-          workerClearTimeout(attempt.watchdogTimer);
+          globalThis.clearTimeout(attempt.watchdogTimer);
           attempt.watchdogTimer = null;
         }
         if (this.settled || attempt.aborted || attempt.finished) return;
 
-        attempt.watchdogTimer = workerSetTimeout(() => {
+        attempt.watchdogTimer = globalThis.setTimeout(() => {
           attempt.watchdogTimer = null;
           if (this.settled || attempt.aborted || attempt.finished) return;
 
@@ -384,7 +374,7 @@ export class ResilientHlsLoader implements Loader<LoaderContext> {
 
       const handleAttemptFailure = (code: number, text: string, response: Response | null) => {
         if (attempt.watchdogTimer !== null) {
-          workerClearTimeout(attempt.watchdogTimer);
+          globalThis.clearTimeout(attempt.watchdogTimer);
           attempt.watchdogTimer = null;
         }
         attempt.finished = true;
@@ -515,7 +505,7 @@ export class ResilientHlsLoader implements Loader<LoaderContext> {
           }
 
           if (attempt.watchdogTimer !== null) {
-            workerClearTimeout(attempt.watchdogTimer);
+            globalThis.clearTimeout(attempt.watchdogTimer);
             attempt.watchdogTimer = null;
           }
 
@@ -568,7 +558,7 @@ export class ResilientHlsLoader implements Loader<LoaderContext> {
         this.settled = true;
         attempt.finished = true;
         if (attempt.watchdogTimer !== null) {
-          workerClearTimeout(attempt.watchdogTimer);
+          globalThis.clearTimeout(attempt.watchdogTimer);
           attempt.watchdogTimer = null;
         }
         this.activeAttempts.delete(attempt);
@@ -608,105 +598,6 @@ export class ResilientHlsLoader implements Loader<LoaderContext> {
       void run();
     };
 
-    const useWorker =
-      typeof this.runtime.shouldUseWorkerFetch === "function" &&
-      this.runtime.shouldUseWorkerFetch();
-
-    if (useWorker) {
-      const transport = this.runtime.workerFetchTransport ?? getDefaultWorkerFetchTransport();
-      const reqHeaders: Array<[string, string]> = [];
-      if (context.headers) {
-        for (const [k, v] of Object.entries(context.headers)) {
-          if (typeof v === "string") reqHeaders.push([k, v]);
-        }
-      }
-      if (
-        typeof context.rangeStart === "number" &&
-        typeof context.rangeEnd === "number" &&
-        context.rangeEnd > context.rangeStart
-      ) {
-        reqHeaders.push(["Range", `bytes=${context.rangeStart}-${context.rangeEnd - 1}`]);
-      }
-
-      const abortFn = transport.startLoad(
-        {
-          url: context.url,
-          responseType: context.responseType === "text" ? "text" : "arraybuffer",
-          kind,
-          headers: reqHeaders,
-          stallTimeoutMs,
-          hardTimeoutMs,
-          maxAttempts,
-        },
-        {
-          onStall: (event) => {
-            if (this.settled) return;
-            this.runtime.onStallTrigger?.(event);
-          },
-          onSuccess: (result) => {
-            if (this.settled) return;
-            this.settled = true;
-            this.abortWorkerLoad = null;
-            this.cleanupAll();
-
-            const finishedAt = this.now();
-            const hdrs = new Headers();
-            for (const [k, v] of result.headers) {
-              try {
-                hdrs.set(k, v);
-              } catch {
-                // ignore invalid header names
-              }
-            }
-            this.winningHeaders = hdrs;
-            this.stats.loading.first = loadStart + result.firstByteOffsetMs;
-            this.stats.loading.end = finishedAt;
-            this.stats.loaded = result.bytes;
-            this.stats.total = result.bytes;
-            this.stats.chunkCount = Math.max(1, result.chunkCount);
-            this.stats.retry = result.winnerAttempt;
-
-            this.runtime.onLoadComplete?.({
-              kind,
-              url: context.url,
-              durationMs: Math.max(0, result.durationMs),
-              bytes: result.bytes,
-              winnerAttempt: result.winnerAttempt,
-              hedgedWin: result.hedgedWin,
-              stallTriggersForLoad: result.stallTriggersForLoad,
-            });
-
-            callbacks.onSuccess(
-              {
-                url: result.finalUrl || context.url,
-                data: result.data,
-              },
-              this.stats,
-              context,
-              null
-            );
-          },
-          onError: (code, text) => {
-            this.abortWorkerLoad = null;
-            finishError(code, text, null);
-          },
-          onTimeout: (elapsedHardMs) => {
-            this.abortWorkerLoad = null;
-            finishTimeout(elapsedHardMs || hardTimeoutMs);
-          },
-          onWorkerFailed: () => {
-            this.abortWorkerLoad = null;
-            startMainThreadLoad();
-          },
-        }
-      );
-
-      if (abortFn) {
-        this.abortWorkerLoad = abortFn;
-        return;
-      }
-    }
-
     startMainThreadLoad();
   }
 
@@ -728,13 +619,8 @@ export class ResilientHlsLoader implements Loader<LoaderContext> {
   }
 
   private cleanupAll(): void {
-    if (this.abortWorkerLoad) {
-      const abortFn = this.abortWorkerLoad;
-      this.abortWorkerLoad = null;
-      abortFn();
-    }
     if (this.hardTimeoutTimer !== null) {
-      workerClearTimeout(this.hardTimeoutTimer);
+      globalThis.clearTimeout(this.hardTimeoutTimer);
       this.hardTimeoutTimer = null;
     }
     for (const attempt of this.activeAttempts) {
