@@ -115,7 +115,9 @@ export class HlsPlayerEngine {
   private recoveryRetryAttempt = 0;
   private lastObservedPlayheadSec = 0;
   private lastPlayheadAdvanceAtMs = 0;
+  private lastBufferAppendAtMs = 0;
   private lastGuardTickAtMs = 0;
+  private hiddenTelemetrySkipCount = 0;
   private softRecoverTriedForStall = false;
   private lastBackgroundResumeAtMs = 0;
   private keepAliveLockRelease: (() => void) | null = null;
@@ -1017,6 +1019,7 @@ export class HlsPlayerEngine {
       segmentHardTimeoutMs: 5000,
       playlistHardTimeoutMs: 3500,
       fetchFn: (input, init) => this.interceptor.getTransportFetch()(input, init),
+      shouldUseWorkerFetch: () => !this.interceptor.hasTestFetchHook(),
       consumePrefetchedManifest: (url) => {
         const cached = this.prefetchedManifest.get(url);
         if (cached !== undefined) {
@@ -1027,16 +1030,19 @@ export class HlsPlayerEngine {
       },
       onStallTrigger: (event) => {
         if (!hlsRef || this.hls !== hlsRef) return;
-        if (this.isDegradationSuppressed()) return;
-        this.telemetry.stallTriggers += 1;
+        const suppressed = this.isDegradationSuppressed();
+        if (!suppressed) {
+          this.telemetry.stallTriggers += 1;
+        }
         const what = event.kind === "playlist" ? "плейлист" : "сегмент";
         const sizeInfo =
           event.phase === "stream" && event.bytesSoFar > 0
             ? `, ${Math.round(event.bytesSoFar / 1024)}КБ`
             : ", TTFB";
+        const bgTag = this.isTabBackgrounded() ? ", фон" : "";
         this.pushLog(
           "watchdog",
-          `Watchdog: ${what} завис (${event.elapsedMs}мс${sizeInfo}) → дубль`
+          `Watchdog: ${what} завис (${event.elapsedMs}мс${sizeInfo}${bgTag}) → дубль`
         );
       },
       onLoadComplete: (event) => {
@@ -1070,14 +1076,15 @@ export class HlsPlayerEngine {
       onLoadFailure: (event) => {
         if (!hlsRef || this.hls !== hlsRef) return;
         if (event.code === 404) return;
-        if (this.isDegradationSuppressed()) return;
         const what = event.kind === "playlist" ? "плейлист" : "сегмент";
         const detail = event.timedOut
           ? "таймаут"
           : event.code > 0
             ? `HTTP ${event.code}`
             : "обрыв";
-        this.pushLog("error", `Дроп (${what}): ${detail}`);
+        const bgTag = this.isTabBackgrounded() ? " (фон)" : "";
+        this.pushLog("error", `Дроп (${what}${bgTag}): ${detail}`);
+        if (this.isDegradationSuppressed()) return;
         const reason =
           event.kind === "playlist" ? "playlist-error" : "segment-error";
         const shouldSwitch = this.nodeHealth.recordDegradation(reason);
@@ -1140,6 +1147,13 @@ export class HlsPlayerEngine {
 
     hlsRef = hls;
     this.hls = hls;
+
+    const markBufferActivity = () => {
+      if (this.hls !== hls) return;
+      this.lastBufferAppendAtMs = Date.now();
+    };
+    hls.on(Events.BUFFER_APPENDING, markBufferActivity);
+    hls.on(Events.BUFFER_APPENDED, markBufferActivity);
 
     hls.on(Events.MANIFEST_PARSED, () => {
       if (this.hls !== hls) return;
@@ -1348,12 +1362,28 @@ export class HlsPlayerEngine {
         !this.isSwitchingNode &&
         !video.paused &&
         !video.seeking &&
-        video.readyState < 3 &&
-        !this.isDegradationSuppressed()
+        video.readyState < 3
       ) {
-        this.telemetry.realStalls += 1;
+        if (!this.isDegradationSuppressed()) {
+          this.telemetry.realStalls += 1;
+        }
         const buf = this.computeForwardBufferSec();
-        this.pushLog("stall", `Буферизация (waiting, буфер ${buf.toFixed(1)}с)`);
+        const bgTag = this.isTabBackgrounded() ? ", фон" : "";
+        this.pushLog("stall", `Буферизация (waiting${bgTag}, буфер ${buf.toFixed(1)}с)`);
+      }
+    };
+
+    const onEmptied = () => {
+      if (
+        this.hasStartedPlaying &&
+        !this.isSwitchingNode &&
+        !this.isSwitchingDvr &&
+        !this.isStopping
+      ) {
+        this.pushLog(
+          "error",
+          `Сброс видео-буфера (emptied${this.isTabBackgrounded() ? ", фон" : ""})`
+        );
       }
     };
 
@@ -1361,12 +1391,14 @@ export class HlsPlayerEngine {
     video.addEventListener("pause", onPause);
     video.addEventListener("playing", onPlaying);
     video.addEventListener("waiting", onWaiting);
+    video.addEventListener("emptied", onEmptied);
 
     this.videoListeners = [
       () => video.removeEventListener("play", onPlay),
       () => video.removeEventListener("pause", onPause),
       () => video.removeEventListener("playing", onPlaying),
       () => video.removeEventListener("waiting", onWaiting),
+      () => video.removeEventListener("emptied", onEmptied),
     ];
   }
 
@@ -1394,6 +1426,10 @@ export class HlsPlayerEngine {
         }
         if (this.hls && !this.dvrActive) {
           this.hls.config.maxBufferLength = 16;
+          this.hls.config.liveSyncDuration = Math.max(
+            4.5,
+            this.latencyConfig.liveSyncDuration + 1.5
+          );
         }
       } else if (this.hiddenSinceMs !== null || this.isFrozen || this.hadErrorWhileHidden) {
         this.handleWakeUp(false);
@@ -1493,6 +1529,7 @@ export class HlsPlayerEngine {
   private resetPlayheadTracker(currentTime = 0): void {
     this.lastObservedPlayheadSec = Number.isFinite(currentTime) ? currentTime : 0;
     this.lastPlayheadAdvanceAtMs = Date.now();
+    this.lastBufferAppendAtMs = 0;
     this.lastGuardTickAtMs = Date.now();
     this.softRecoverTriedForStall = false;
   }
@@ -1574,12 +1611,15 @@ export class HlsPlayerEngine {
     this.hiddenSinceMs = null;
     this.isFrozen = false;
     this.lastWakeAtMs = now;
+    this.hiddenTelemetrySkipCount = 0;
     this.clearPostWakeTimer();
     this.resetPlayheadTracker(this.video.currentTime);
     if (this.hls && !this.dvrActive) {
       this.hls.config.maxBufferLength = 10;
+      this.hls.config.liveSyncDuration = this.latencyConfig.liveSyncDuration;
     }
     this.compressor.resumeIfNeeded();
+    this.refreshAndEmitTelemetry();
 
     if (this.recoveryRetryTimer !== null && !this.userPaused && !this.isSwitchingNode) {
       this.clearRecoveryRetry();
@@ -1673,6 +1713,17 @@ export class HlsPlayerEngine {
     }, 800);
 
     this.telemetryTimer = workerSetInterval(() => {
+      // While hidden, emit periodic telemetry every 3s instead of every 500ms to cut
+      // unnecessary postMessage + extension IPC churn on the background main thread.
+      if (typeof document !== "undefined" && document.hidden) {
+        this.hiddenTelemetrySkipCount += 1;
+        if (this.hiddenTelemetrySkipCount < 6) {
+          return;
+        }
+        this.hiddenTelemetrySkipCount = 0;
+      } else {
+        this.hiddenTelemetrySkipCount = 0;
+      }
       this.refreshAndEmitTelemetry();
     }, 500);
   }
@@ -1720,6 +1771,11 @@ export class HlsPlayerEngine {
 
     const stuckDurationMs =
       this.lastPlayheadAdvanceAtMs > 0 ? Math.max(0, now - this.lastPlayheadAdvanceAtMs) : 0;
+    const currentBufferSec = this.computeForwardBufferSec();
+    const msSinceLastAppend =
+      this.lastBufferAppendAtMs > 0
+        ? Math.max(0, now - this.lastBufferAppendAtMs)
+        : Number.POSITIVE_INFINITY;
 
     const wdAction = evaluateBackgroundWatchdog({
       isHidden,
@@ -1734,6 +1790,8 @@ export class HlsPlayerEngine {
       playbackRate: this.video.playbackRate,
       readyState: this.video.readyState,
       currentTime: this.video.currentTime,
+      bufferSec: currentBufferSec,
+      msSinceLastAppend,
       stuckDurationMs,
       nextBufferedRangeStart: this.findNextBufferedRangeStart(this.video.currentTime),
       alreadyTriedSoftRecover: this.softRecoverTriedForStall,
@@ -1753,11 +1811,10 @@ export class HlsPlayerEngine {
       return;
     } else if (wdAction.type === "restart-load") {
       this.softRecoverTriedForStall = true;
+      // Non-destructive load restart ONLY — NEVER call hls.recoverMediaError() here,
+      // because recoverMediaError() detaches MediaSource, fires video.emptied, wipes
+      // freshly appended segments, and turns the player solid black!
       this.hls.startLoad(-1);
-      if (this.video.readyState < 3 && now - this.lastMediaRecoveryAt > 3000) {
-        this.lastMediaRecoveryAt = now;
-        this.hls.recoverMediaError();
-      }
       return;
     } else if (wdAction.type === "reload-stream") {
       this.softRecoverTriedForStall = false;

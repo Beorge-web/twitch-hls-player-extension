@@ -101,6 +101,13 @@ export class TwitchInterceptor {
     }
   }
 
+  public hasTestFetchHook(): boolean {
+    return (
+      typeof (window as unknown as { __THP_TEST_FETCH__?: typeof fetch }).__THP_TEST_FETCH__ ===
+      "function"
+    );
+  }
+
   /**
    * Returns the raw transport fetch function (supports optional chaos/test hook in Chrome tests).
    */

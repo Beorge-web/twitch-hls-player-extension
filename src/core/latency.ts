@@ -41,7 +41,10 @@ export function computeLatencyConfig(targetLatencySec: number): LatencyConfig {
     targetLatencySec: round2(clamped),
     softCatchupThresholdSec: round2(clamped + 0.5),
     hardSeekThresholdSec: round2(clamped + 3.5),
-    minBufferForSpeedupSec: round2(Math.max(1.8, Math.min(2.4, clamped - 1.0))),
+    // Keep >= 3.2s forward buffer floor at default 3.5s target so 1.06x catch-up never
+    // starves the MSE buffer down to ~1.7s where a single 1.5s Chrome background hiccup
+    // would silence audio and trigger 5s silent-tab throttling.
+    minBufferForSpeedupSec: round2(Math.max(2.6, Math.min(3.4, clamped - 0.3))),
   };
 }
 

@@ -269,37 +269,50 @@ async function main() {
     );
     await sleep(1500);
 
-    // CHECK 1: Verify Dedicated Worker timer + HLS transmuxer worker are BOTH active!
+    // CHECK 1: Verify Dedicated Worker timer + HLS transmuxer worker + Fetch worker are ALL active!
     const workerTimerActive = await pageCdp.eval(`window.__THP_DEBUG__.isWorkerTimerActive()`);
     const transmuxerWorkerActive = await pageCdp.eval(
       `window.__THP_DEBUG__.isTransmuxerWorkerActive()`
     );
+    const fetchWorkerActive = await pageCdp.eval(`window.__THP_DEBUG__.isFetchWorkerActive()`);
     console.log(
-      `[check1] workerTimerActive=${workerTimerActive}, transmuxerWorkerActive=${transmuxerWorkerActive}`
+      `[check1] workerTimerActive=${workerTimerActive}, transmuxerWorkerActive=${transmuxerWorkerActive}, fetchWorkerActive=${fetchWorkerActive}`
     );
     assert(workerTimerActive === true, "WorkerTimerScheduler is not using a Dedicated Web Worker");
     assert(
       transmuxerWorkerActive === true,
       "hls.js transmuxer is NOT running in a Dedicated Web Worker (fell back to main thread!)"
     );
+    assert(
+      fetchWorkerActive === true,
+      "ResilientHlsLoader is NOT using the Dedicated Fetch Worker!"
+    );
 
-    // CHECK 2: Heavy background main-thread CPU load (simulating fast Twitch chat + 7TV) for 20s!
-    console.log("[check2] Hiding tab under simulated 7TV/Twitch chat CPU load (20s)...");
+    // CHECK 2: Heavy background main-thread CPU load + DIAG2 2.2s main-thread stall burst while hidden!
+    console.log("[check2] Hiding tab under simulated 7TV/Twitch chat CPU load + 2.2s main-thread hiccup (20s)...");
     await pageCdp.eval(`(() => {
       const v = document.querySelector('video[data-thp-video="true"]');
       if (v) v.playbackRate = 1.06; // verify it immediately resets to 1.0 on hide
 
+      // Track unexpected video 'emptied' events and zero-width black-screen states (DIAG2 regression)
+      window.__EMPTIED_COUNT__ = 0;
+      window.__ZERO_WIDTH_SEEN__ = false;
+      v?.addEventListener("emptied", () => { window.__EMPTIED_COUNT__ += 1; });
+
       // Track telemetry.updatedAt gaps (driven by Worker timer) vs main-thread load
       window.__TELEM_GAPS__ = [];
       let lastTelemTs = window.__THP_DEBUG__.getTelemetry().updatedAt;
+      let tickIdx = 0;
       window.__BG_CPU_TIMER__ = setInterval(() => {
+        tickIdx += 1;
         const cur = window.__THP_DEBUG__.getTelemetry().updatedAt;
         if (cur !== lastTelemTs) {
           window.__TELEM_GAPS__.push(cur - lastTelemTs);
           lastTelemTs = cur;
         }
-        // 35ms busy work simulating heavy 7TV animated emotes + Twitch React chat renders
-        const end = performance.now() + 35;
+        // At +5s hidden (tick 20), inject a 2.2s main-thread hiccup reproducing DIAG2 ms=7019->9675!
+        const busyMs = tickIdx === 20 ? 2200 : 35;
+        const end = performance.now() + busyMs;
         while (performance.now() < end) {}
       }, 250);
     })()`);
@@ -348,18 +361,22 @@ async function main() {
         ct: v.currentTime,
         paused: v.paused,
         rs: v.readyState,
+        w: v.videoWidth,
         buf: t.bufferSec,
         stalls: t.realStalls,
+        emptiedCount: window.__EMPTIED_COUNT__ || 0,
         sleepLogs,
       };
     })()`);
 
     const playedDelta = afterCpuBg.ct - beforeHide.ct;
     console.log(
-      `[check2] 20s hidden under CPU load: played=${playedDelta.toFixed(2)}s, maxRate=${maxRateWhileHidden}, anyPaused=${anyPausedWhileHidden}, sleepLogs=${afterCpuBg.sleepLogs.length}, buf=${afterCpuBg.buf}s`
+      `[check2] 20s hidden under CPU load + 2.2s hiccup: played=${playedDelta.toFixed(2)}s, maxRate=${maxRateWhileHidden}, anyPaused=${anyPausedWhileHidden}, emptied=${afterCpuBg.emptiedCount}, w=${afterCpuBg.w}, sleepLogs=${afterCpuBg.sleepLogs.length}, buf=${afterCpuBg.buf}s`
     );
     assert(maxRateWhileHidden <= 1.01, `playbackRate did not reset to 1.0 while hidden (got ${maxRateWhileHidden})`);
     assert(!anyPausedWhileHidden, "Video unexpectedly paused while hidden");
+    assert(afterCpuBg.emptiedCount === 0, `Unexpected video.emptied (${afterCpuBg.emptiedCount}) during background playback (black-screen regression!)`);
+    assert(afterCpuBg.w > 0, `videoWidth collapsed to 0 during background playback (black-screen regression!)`);
     assert(playedDelta >= 17, `Background playback stalled under CPU load (advanced only ${playedDelta.toFixed(2)}s / 20s)`);
     assert(afterCpuBg.sleepLogs.length === 0, `Main-thread timer sleep detected: ${JSON.stringify(afterCpuBg.sleepLogs)}`);
 
@@ -391,8 +408,9 @@ async function main() {
           window.__EXPIRED_PATHS__.add(pathKey);
           return new Response("Expired", { status: 403, statusText: "Forbidden" });
         }
-        if (armStall && /\\.ts(\\?|$)/i.test(url) && !isHedge) {
+        if (armStall && (/\\.(ts|m4s|mp4|cmf[av])(\\?|$)|\\/v1\\/segment\\//i.test(url)) && !isHedge) {
           armStall = false;
+          window.__STALLED_SEG_URL__ = url;
           const realRes = await origFetch(input, init);
           if (!realRes.ok || !realRes.body) return realRes;
           const reader = realRes.body.getReader();
@@ -420,10 +438,18 @@ async function main() {
     })()`);
 
     const hedgedBefore = await pageCdp.eval(`window.__THP_DEBUG__.getTelemetry().hedgedWins`);
-    await sleep(6000);
-    const hedgedAfter = await pageCdp.eval(`window.__THP_DEBUG__.getTelemetry().hedgedWins`);
-    console.log(`[check3a] Hidden 15s segment stall hedgedWins: ${hedgedBefore} -> ${hedgedAfter}`);
-    assert(hedgedAfter > hedgedBefore, "Hidden 15s segment stall was not rescued by hedged retry");
+    let hedgedAfter = hedgedBefore;
+    for (let i = 0; i < 10; i++) {
+      await sleep(1000);
+      hedgedAfter = await pageCdp.eval(`window.__THP_DEBUG__.getTelemetry().hedgedWins`);
+      if (hedgedAfter > hedgedBefore) break;
+    }
+    const check3aDiag = await pageCdp.eval(`(() => {
+      const t = window.__THP_DEBUG__.getTelemetry();
+      return { stalledUrl: window.__STALLED_SEG_URL__ || null, logs: (t.recentLogs || []).slice(-6).map(l => l.message) };
+    })()`);
+    console.log(`[check3a] Hidden 15s segment stall hedgedWins: ${hedgedBefore} -> ${hedgedAfter} (stalled=${Boolean(check3aDiag.stalledUrl)})`);
+    assert(hedgedAfter > hedgedBefore, `Hidden 15s segment stall was not rescued by hedged retry: ${JSON.stringify(check3aDiag)}`);
 
     // Now expire the active edge session playlists with 403 while still hidden
     await pageCdp.eval(`window.__EXPIRE_PLAYLIST_UNTIL__ = Date.now() + 4000;`);

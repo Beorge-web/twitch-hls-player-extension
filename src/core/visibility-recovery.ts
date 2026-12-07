@@ -109,10 +109,16 @@ export function evaluateWakeRecovery(input: WakeEvaluationInput): WakeRecoveryAc
     return input.videoPaused ? { type: "play" } : { type: "none" };
   }
 
-  // If the stream is actively playing, never interrupt it (no seeks, no reloads),
-  // even after returning from a long background tab or a window drag visibility flicker.
-  if (!input.videoPaused && input.status === "playing") {
+  // If the stream is actively playing with decoded media present, never interrupt it
+  // (no seeks, no reloads), even after returning from a long background tab or window drag.
+  // If readyState === 0 && bufferSec === 0, the media element was unexpectedly emptied,
+  // so allow recovery instead of leaving a solid black screen with a green "playing" badge.
+  if (!input.videoPaused && input.status === "playing" && (input.readyState > 0 || input.bufferSec > 0)) {
     return { type: "none" };
+  }
+
+  if (!input.videoPaused && input.status === "playing" && input.readyState === 0 && input.bufferSec <= 0) {
+    return { type: "restart-load-and-play" };
   }
 
   // Browser paused the video (e.g., Tab Freeze / sleep or background-tab autoplay deferral).
@@ -222,6 +228,10 @@ export interface BackgroundWatchdogInput {
   playbackRate: number;
   readyState: number;
   currentTime: number;
+  /** Current forward buffer ahead of playhead in seconds (optional for backwards compat) */
+  bufferSec?: number;
+  /** Milliseconds since the last MSE SourceBuffer append started or finished */
+  msSinceLastAppend?: number;
   stuckDurationMs: number;
   nextBufferedRangeStart: number | null;
   alreadyTriedSoftRecover: boolean;
@@ -232,7 +242,9 @@ export interface BackgroundWatchdogInput {
  * Keeps live playback healthy while the tab is hidden or occluded:
  * 1. Resets any elevated catch-up playbackRate back to 1.0x so forward buffer never drains to 0.
  * 2. Auto-resumes an unexpectedly paused audible video (without fighting Chrome pausing muted video).
- * 3. Detects silent MSE stalls/buffer holes and nudges, restarts load, or reloads in background.
+ * 3. Detects genuine MSE stalls/buffer holes and nudges, restarts load (non-destructively), or
+ *    reloads only after a prolonged dead stall — NEVER interrupting a stream that has buffered data
+ *    or just appended a fresh segment!
  */
 export function evaluateBackgroundWatchdog(
   input: BackgroundWatchdogInput
@@ -258,26 +270,47 @@ export function evaluateBackgroundWatchdog(
   }
 
   if (!input.videoPaused && (isAudible || !input.isHidden)) {
+    const bufferSec =
+      typeof input.bufferSec === "number" && Number.isFinite(input.bufferSec)
+        ? Math.max(0, input.bufferSec)
+        : 0;
+    const msSinceLastAppend =
+      typeof input.msSinceLastAppend === "number" && Number.isFinite(input.msSinceLastAppend)
+        ? Math.max(0, input.msSinceLastAppend)
+        : Number.POSITIVE_INFINITY;
+
     const isStuck =
       (input.readyState < 3 && input.stuckDurationMs >= 7000) ||
       input.stuckDurationMs >= 9000;
 
     if (isStuck) {
+      // Non-destructive gap nudge is always safe when a future buffered range already exists
+      if (
+        !input.alreadyTriedSoftRecover &&
+        input.nextBufferedRangeStart !== null &&
+        Number.isFinite(input.nextBufferedRangeStart) &&
+        input.nextBufferedRangeStart > input.currentTime &&
+        input.nextBufferedRangeStart - input.currentTime <= 4.0
+      ) {
+        return {
+          type: "nudge-buffer",
+          targetTime: Math.round((input.nextBufferedRangeStart + 0.05) * 100) / 100,
+        };
+      }
+
+      // If forward buffer already holds playable data OR a segment just started/finished
+      // appending, NEVER call restart-load or reload-stream — let MSE finish decoding it!
+      if (bufferSec >= 0.35 || msSinceLastAppend < 3000) {
+        return { type: "none" };
+      }
+
       if (!input.alreadyTriedSoftRecover) {
-        if (
-          input.nextBufferedRangeStart !== null &&
-          Number.isFinite(input.nextBufferedRangeStart) &&
-          input.nextBufferedRangeStart > input.currentTime &&
-          input.nextBufferedRangeStart - input.currentTime <= 4.0
-        ) {
-          return {
-            type: "nudge-buffer",
-            targetTime: Math.round((input.nextBufferedRangeStart + 0.05) * 100) / 100,
-          };
-        }
         return { type: "restart-load" };
       }
-      if (input.stuckDurationMs >= 14_000) {
+
+      // Only escalate to a full stream reload after a prolonged genuinely dead stall
+      // with empty buffer and no recent segment appends (protects against Chrome's 5s bursts).
+      if (input.stuckDurationMs >= 20_000 && bufferSec < 0.2 && msSinceLastAppend >= 4000) {
         return { type: "reload-stream" };
       }
     }

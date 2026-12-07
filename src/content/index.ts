@@ -1,3 +1,4 @@
+import { resolveControllableLatencySec } from "../core/latency";
 import {
   BRIDGE_SOURCE,
   clampSettings,
@@ -14,6 +15,16 @@ const STORAGE_KEY = "thp_settings";
 
 let currentSettings: ExtensionSettings = { ...DEFAULT_SETTINGS };
 let latestTelemetry: PlayerTelemetry = createEmptyTelemetry();
+let lastBadgeKey = "";
+
+function computeBadgeKey(t: PlayerTelemetry): string {
+  const lat = resolveControllableLatencySec(
+    t.broadcasterLatencySec,
+    t.liveEdgeLatencySec
+  );
+  const roundedLat = lat !== null ? lat.toFixed(0) : "none";
+  return `${t.active ? 1 : 0}|${t.status}|${roundedLat}`;
+}
 
 function postToMain(msg: ContentToMainMessage): void {
   window.postMessage(msg, "*");
@@ -59,15 +70,19 @@ window.addEventListener("message", (event: MessageEvent) => {
     void loadAndSendSettings();
   } else if (msg.type === "TELEMETRY") {
     latestTelemetry = msg.payload;
-    try {
-      chrome.runtime
-        .sendMessage({
-          type: "THP_BADGE_UPDATE",
-          telemetry: latestTelemetry,
-        })
-        .catch(() => {});
-    } catch {
-      // ignore if extension context invalidated
+    const badgeKey = computeBadgeKey(latestTelemetry);
+    if (badgeKey !== lastBadgeKey) {
+      lastBadgeKey = badgeKey;
+      try {
+        chrome.runtime
+          .sendMessage({
+            type: "THP_BADGE_UPDATE",
+            telemetry: latestTelemetry,
+          })
+          .catch(() => {});
+      } catch {
+        // ignore if extension context invalidated
+      }
     }
   } else if (msg.type === "SAVE_SETTINGS") {
     void saveSettingsPatch(msg.payload);

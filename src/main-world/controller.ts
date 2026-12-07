@@ -1,5 +1,6 @@
 import { parseTwitchRoute, type TwitchRoute } from "../core/route";
 import { isWorkerTimerActive } from "../core/worker-timer";
+import { isFetchWorkerActive } from "../core/worker-fetch";
 import {
   BRIDGE_SOURCE,
   clampCompressorSettings,
@@ -613,6 +614,7 @@ export class MainWorldController {
         this.applyLocalSettingsPatch({ targetLatencySec: sec }),
       isWorkerTimerActive: () => isWorkerTimerActive(),
       isTransmuxerWorkerActive: () => this.engine.isTransmuxerWorkerActive(),
+      isFetchWorkerActive: () => isFetchWorkerActive(),
     };
   }
 

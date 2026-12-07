@@ -128,7 +128,7 @@ describe("evaluateWakeRecovery", () => {
     // Brief tab switch or window drag
     expect(evaluateWakeRecovery(base)).toEqual({ type: "none" });
 
-    // Even after a long 2-minute background tab, if still playing, do NOT seek or reload!
+    // Even after a long 2-minute background tab, if still playing with media, do NOT seek or reload!
     expect(
       evaluateWakeRecovery({
         ...base,
@@ -138,6 +138,18 @@ describe("evaluateWakeRecovery", () => {
         effectiveLatencySec: 8.5,
       })
     ).toEqual({ type: "none" });
+  });
+
+  it("recovers if video was unexpectedly emptied (readyState 0, buffer 0) despite playing status", () => {
+    expect(
+      evaluateWakeRecovery({
+        ...base,
+        videoPaused: false,
+        readyState: 0,
+        bufferSec: 0,
+        status: "playing",
+      })
+    ).toEqual({ type: "restart-load-and-play" });
   });
 
   it("never resumes when user explicitly paused before hiding tab", () => {
@@ -399,15 +411,56 @@ describe("evaluateBackgroundWatchdog", () => {
     ).toEqual({ type: "restart-load" });
   });
 
-  it("escalates to background stream reload if soft recovery did not unstick playback", () => {
+  it("escalates to background stream reload only after prolonged dead stall with empty buffer", () => {
+    // 14.5s is still within transient Chrome 5s background burst tolerance -> wait
     expect(
       evaluateBackgroundWatchdog({
         ...base,
         readyState: 2,
+        bufferSec: 0,
+        msSinceLastAppend: 5000,
         stuckDurationMs: 14_500,
         alreadyTriedSoftRecover: true,
       })
+    ).toEqual({ type: "none" });
+
+    // 20.5s dead stall with empty buffer and no recent appends -> reload
+    expect(
+      evaluateBackgroundWatchdog({
+        ...base,
+        readyState: 2,
+        bufferSec: 0,
+        msSinceLastAppend: 6000,
+        stuckDurationMs: 20_500,
+        alreadyTriedSoftRecover: true,
+      })
     ).toEqual({ type: "reload-stream" });
+  });
+
+  it("DIAG2 regression: NEVER restarts load or reloads when a segment just appended or buffer is present", () => {
+    // Exact DIAG2 ms=17795 -> 17810 scenario: segment just appended 15ms ago while readyState=2
+    expect(
+      evaluateBackgroundWatchdog({
+        ...base,
+        readyState: 2,
+        bufferSec: 0,
+        msSinceLastAppend: 15,
+        stuckDurationMs: 7500,
+        alreadyTriedSoftRecover: false,
+      })
+    ).toEqual({ type: "none" });
+
+    // Playable forward buffer already present -> never wipe MediaSource!
+    expect(
+      evaluateBackgroundWatchdog({
+        ...base,
+        readyState: 2,
+        bufferSec: 1.8,
+        msSinceLastAppend: 10_000,
+        stuckDurationMs: 25_000,
+        alreadyTriedSoftRecover: true,
+      })
+    ).toEqual({ type: "none" });
   });
 
   it("does nothing when user paused, frozen, or in DVR mode", () => {

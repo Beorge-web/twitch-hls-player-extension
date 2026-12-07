@@ -230,7 +230,9 @@ export class NativePlayerGuard {
 
     if (this.enforceTimer === null) {
       this.enforceTimer = setInterval(() => {
-        if (this.active) {
+        // Avoid periodic DOM queries + React fiber walks while the tab is hidden;
+        // MutationObserver and video play/playing hooks still intercept any native activity.
+        if (this.active && (typeof document === "undefined" || !document.hidden)) {
           this.suppressAllNativeElements();
         }
       }, 1000);
